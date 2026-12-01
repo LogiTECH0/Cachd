@@ -163,6 +163,18 @@ public sealed class CacheManager
         }
     }
 
+    public void ClearVisitHistory()
+    {
+        lock (_lock)
+        {
+            foreach (var page in _pages.Values)
+            {
+                page.LastVisitedAt = null;
+                page.VisitCount = 0;
+            }
+        }
+    }
+
     public CachedPage? GetPage(string url)
     {
         if (!TryNormalizeUrl(url, out var normalizedUrl))

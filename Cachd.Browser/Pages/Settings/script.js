@@ -113,6 +113,43 @@ function showToast(text, isError = false) {
   toastTimer = setTimeout(() => toast.classList.remove("visible"), 1500);
 }
 
+const clearHistoryButton = document.getElementById("clearHistoryButton");
+const clearCacheButton = document.getElementById("clearCacheButton");
+
+clearHistoryButton.addEventListener("click", async () => {
+  if (!window.confirm("Clear saved browsing history and reset suggestions? Offline snapshots will stay available."))
+    return;
+
+  clearHistoryButton.disabled = true;
+  try {
+    await CefSharp.BindObjectAsync("cachdSystem");
+    await cachdSystem.clearBrowsingHistory();
+    showToast("Browsing history cleared");
+  } catch (error) {
+    console.error("[Cachd Settings] Could not clear browsing history:", error);
+    showToast("Could not clear history", true);
+  } finally {
+    clearHistoryButton.disabled = false;
+  }
+});
+
+clearCacheButton.addEventListener("click", async () => {
+  if (!window.confirm("Clear cached website resources? Saved offline snapshots will stay available."))
+    return;
+
+  clearCacheButton.disabled = true;
+  try {
+    await CefSharp.BindObjectAsync("cachdSystem");
+    await cachdSystem.clearBrowserCache();
+    showToast("Website cache cleared");
+  } catch (error) {
+    console.error("[Cachd Settings] Could not clear website cache:", error);
+    showToast("Could not clear cache", true);
+  } finally {
+    clearCacheButton.disabled = false;
+  }
+});
+
 async function saveSettings() {
   if (!bridgeReady) {
     showToast("Could not save", true);

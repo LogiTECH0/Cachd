@@ -13,7 +13,7 @@ namespace Cachd.Browser.Services;
 public sealed class OfflineSnapshotService
 {
     private readonly string _storageDirectory;
-    private const string FormStateMarker = "data-cachd-local-form-state=\"v2\"";
+    private const string FormStateMarker = "data-cachd-local-form-state=\"v4\"";
     private const string SourceHashMarker = "data-cachd-source-hash=\"";
 
     public OfflineSnapshotService()
@@ -111,11 +111,51 @@ public sealed class OfflineSnapshotService
             if (!OfflineSnapshotResolver.IsValidSnapshotArchive(response.Data, normalizedUrl))
                 return null;
 
-            var temporaryPath = filePath + ".tmp";
-            await File.WriteAllTextAsync(temporaryPath, response.Data, Encoding.UTF8);
-            File.Move(temporaryPath, filePath, overwrite: true);
+            var stagingDirectory = Path.Combine(_storageDirectory, ".pending", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingDirectory);
+            try
+            {
+                var stagedArchivePath = Path.Combine(stagingDirectory, Path.GetFileName(filePath));
+                var stagedHtmlPath = Path.ChangeExtension(stagedArchivePath, ".html");
+                await File.WriteAllTextAsync(stagedArchivePath, response.Data, Encoding.UTF8);
 
-            var htmlPath = await Task.Run(() => EnsureInteractiveHtml(filePath));
+                var stagedInteractiveHtml = await Task.Run(() =>
+                    EnsureInteractiveHtml(stagedArchivePath, stagedHtmlPath, hash));
+                if (stagedInteractiveHtml is null
+                    && MhtmlParser.IsChromiumErrorArchive(stagedArchivePath))
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[Cachd Offline] Chromium error page was not saved as {normalizedUrl}.");
+                    return null;
+                }
+
+                var stagedMetadataPath = Path.Combine(stagingDirectory, Path.GetFileName(filePath) + ".json");
+                var metadata = new OfflineSnapshotMetadata(normalizedUrl, DateTimeOffset.UtcNow);
+                await File.WriteAllTextAsync(
+                    stagedMetadataPath,
+                    JsonSerializer.Serialize(metadata),
+                    Encoding.UTF8);
+
+                File.Move(stagedArchivePath, filePath, overwrite: true);
+                if (stagedInteractiveHtml is not null)
+                {
+                    File.Move(
+                        stagedInteractiveHtml,
+                        Path.ChangeExtension(filePath, ".html"),
+                        overwrite: true);
+                }
+
+                File.Move(stagedMetadataPath, filePath + ".json", overwrite: true);
+            }
+            finally
+            {
+                if (Directory.Exists(stagingDirectory))
+                    Directory.Delete(stagingDirectory, recursive: true);
+            }
+
+            var htmlPath = File.Exists(Path.ChangeExtension(filePath, ".html"))
+                ? Path.ChangeExtension(filePath, ".html")
+                : null;
             if (htmlPath is not null)
             {
                 System.Diagnostics.Debug.WriteLine(
@@ -126,15 +166,6 @@ public sealed class OfflineSnapshotService
                 System.Diagnostics.Debug.WriteLine(
                     $"[Cachd Offline] Could not extract HTML document from archive: {filePath}");
             }
-
-            var metadataPath = filePath + ".json";
-            var metadataTemporaryPath = metadataPath + ".tmp";
-            var metadata = new OfflineSnapshotMetadata(normalizedUrl, DateTimeOffset.UtcNow);
-            await File.WriteAllTextAsync(
-                metadataTemporaryPath,
-                JsonSerializer.Serialize(metadata),
-                Encoding.UTF8);
-            File.Move(metadataTemporaryPath, metadataPath, overwrite: true);
 
             System.Diagnostics.Debug.WriteLine(
                 $"[Cachd Offline] Snapshot saved: {url}"
@@ -157,19 +188,24 @@ public sealed class OfflineSnapshotService
     }
 
     private static bool LooksLikeHtmlDocument(string content)
-    {
-        return content.Contains("<html", StringComparison.OrdinalIgnoreCase)
-            && !content.Contains("multipart/related", StringComparison.OrdinalIgnoreCase);
-    }
+        => MhtmlParser.IsHtmlDocument(content);
 
     public static string? EnsureInteractiveHtml(string mhtmlPath)
+        => EnsureInteractiveHtml(
+            mhtmlPath,
+            Path.ChangeExtension(mhtmlPath, ".html"),
+            Path.GetFileNameWithoutExtension(mhtmlPath));
+
+    private static string? EnsureInteractiveHtml(
+        string mhtmlPath,
+        string htmlPath,
+        string snapshotId)
     {
         try
         {
             if (!File.Exists(mhtmlPath))
                 return null;
 
-            var htmlPath = Path.ChangeExtension(mhtmlPath, ".html");
             var sourceHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(mhtmlPath)));
             if (File.Exists(htmlPath))
             {
@@ -188,10 +224,10 @@ public sealed class OfflineSnapshotService
             }
 
             var extractedHtml = MhtmlParser.ExtractHtmlWithResources(mhtmlPath);
-            if (!LooksLikeHtmlDocument(extractedHtml))
+            if (!LooksLikeHtmlDocument(extractedHtml)
+                || MhtmlParser.IsChromiumErrorDocument(extractedHtml))
                 return null;
 
-            var snapshotId = Path.GetFileNameWithoutExtension(mhtmlPath);
             var preparedHtml = PrepareInteractiveHtml(extractedHtml, snapshotId, sourceHash);
             var temporaryPath = htmlPath + ".tmp";
             File.WriteAllText(temporaryPath, preparedHtml, Encoding.UTF8);
@@ -208,7 +244,6 @@ public sealed class OfflineSnapshotService
 
     private static string PrepareInteractiveHtml(string html, string snapshotId, string sourceHash)
     {
-        html = Regex.Replace(html, @"<script\b[^>]*>[\s\S]*?</script\s*>", "", RegexOptions.IgnoreCase);
         html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*>[\s\S]*?</\1\s*>", "", RegexOptions.IgnoreCase);
         html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*/?>", "", RegexOptions.IgnoreCase);
         html = Regex.Replace(html,
@@ -226,6 +261,12 @@ public sealed class OfflineSnapshotService
         var script = FormStateScript
             .Replace("__SNAPSHOT_ID__", snapshotId, StringComparison.Ordinal)
             .Replace("__SOURCE_HASH__", sourceHash, StringComparison.Ordinal);
+        const string offlinePolicy = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; worker-src 'none'\">";
+        var headEnd = html.LastIndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+        if (headEnd >= 0)
+            html = html.Insert(headEnd, offlinePolicy);
+        else
+            html = html.Replace("<html", "<html" + offlinePolicy, StringComparison.OrdinalIgnoreCase);
         var bodyEnd = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
         return bodyEnd >= 0
             ? html.Insert(bodyEnd, script)
@@ -233,7 +274,7 @@ public sealed class OfflineSnapshotService
     }
 
     private const string FormStateScript = """
-        <script data-cachd-local-form-state="v2" data-cachd-source-hash="__SOURCE_HASH__">
+        <script data-cachd-local-form-state="v4" data-cachd-source-hash="__SOURCE_HASH__">
         (() => {
           const storageKey = 'cachd-form-state-v1:__SNAPSHOT_ID__';
           const excluded = /password|passwd|passcode|secret|token|auth|csrf|cookie|credit|card|cvv|cvc|ssn|social.?security|one.?time.?code|(^|[^a-z])otp([^a-z]|$)|(^|[^a-z])pin([^a-z]|$)/i;

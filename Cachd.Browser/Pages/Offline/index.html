@@ -213,6 +213,18 @@
             font-size: 13px;
             color: #6B7A82;
         }
+
+        html[data-theme="light"] body { background:#F4F6F7; color:#172126; }
+        html[data-theme="light"] p,
+        html[data-theme="light"] .status,
+        html[data-theme="light"] .cached-page-url { color:#66747B; }
+        html[data-theme="light"] .icon { background:#EDF1F2; }
+        html[data-theme="light"] .status,
+        html[data-theme="light"] .cached-page-item,
+        html[data-theme="light"] .no-cached-pages { background:#FFFFFF; border-color:#D5DEE2; }
+        html[data-theme="light"] .cached-page-item:hover { background:#F7F9FA; }
+        html[data-theme="light"] .cached-page-icon { background:#EDF1F2; }
+        html[data-theme="light"] .cached-page-title { color:#172126; }
     </style>
 </head>
 
@@ -265,8 +277,8 @@
 
         async function loadCachedPages() {
             try {
-                await CefSharp.BindObjectAsync("cachdOffline");
-                const pagesJson = await cachdOffline.getCachedPagesJson();
+                await CefSharp.BindObjectAsync("cachdSystem");
+                const pagesJson = await cachdSystem.getCachedPagesJson();
                 const pages = JSON.parse(pagesJson || "[]");
 
                 if (pages && pages.length > 0) {

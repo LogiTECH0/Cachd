@@ -6,6 +6,45 @@ namespace Cachd.Browser.Services;
 
 public static class MhtmlParser
 {
+    private sealed record CssArchiveResource(
+        string ContentLocation,
+        string ContentId,
+        string Content);
+
+    public static bool IsHtmlDocument(string content)
+    {
+        var htmlStart = content.IndexOf("<html", StringComparison.OrdinalIgnoreCase);
+        if (htmlStart < 0)
+            return false;
+
+        var mimeHeaderStart = content.IndexOf("MIME-Version:", StringComparison.OrdinalIgnoreCase);
+        var multipartHeader = content.IndexOf("multipart/related", StringComparison.OrdinalIgnoreCase);
+        return !(mimeHeaderStart >= 0
+            && mimeHeaderStart < htmlStart
+            && multipartHeader >= 0
+            && multipartHeader < htmlStart);
+    }
+
+    public static bool IsChromiumErrorDocument(string html)
+    {
+        if (Regex.IsMatch(
+                html,
+                @"<html\b[^>]*\bclass\s*=\s*['""][^'""]*\boffline\b",
+                RegexOptions.IgnoreCase | RegexOptions.Singleline))
+            return true;
+
+        return html.Contains("chrome-error://chromewebdata/", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("ERR_INTERNET_DISCONNECTED", StringComparison.OrdinalIgnoreCase)
+            || (html.Contains("Press space to play", StringComparison.OrdinalIgnoreCase)
+                && html.Contains("No internet", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static bool IsChromiumErrorArchive(string mhtmlPath)
+    {
+        var html = ExtractHtmlWithResources(mhtmlPath);
+        return IsHtmlDocument(html) && IsChromiumErrorDocument(html);
+    }
+
     public static string ExtractHtmlWithResources(string mhtmlPath)
     {
         try
@@ -38,6 +77,7 @@ public static class MhtmlParser
             string? htmlContent = null;
             var selectedMainDocument = false;
             var resources = new Dictionary<string, string>();
+            var stylesheets = new List<CssArchiveResource>();
 
             foreach (var part in parts)
             {
@@ -112,6 +152,9 @@ public static class MhtmlParser
                 {
                     var mimeType = GetMimeTypeFromContentType(contentType);
                     var dataUri = $"data:{mimeType};base64,{Convert.ToBase64String(resourceBytes)}";
+
+                    if (mimeType.Equals("text/css", StringComparison.OrdinalIgnoreCase))
+                        stylesheets.Add(new CssArchiveResource(contentLocation, contentId, body));
                     
                     System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Resource: {contentLocation ?? contentId} | Type: {mimeType} | Size: {(resourceBytes?.Length ?? body.Length)} bytes");
                     
@@ -146,6 +189,17 @@ public static class MhtmlParser
 
             htmlContent = Regex.Replace(htmlContent, "=\r?\n", "");
             System.Diagnostics.Debug.WriteLine("[Cachd MHTML] Removed soft line breaks from HTML");
+
+            foreach (var stylesheet in stylesheets)
+            {
+                var css = Regex.Replace(stylesheet.Content, "=\r?\n", "");
+                css = InlineCssResources(css, stylesheet.ContentLocation, resources);
+                css = Regex.Replace(css, @"^\s*@charset\s+(['""]).*?\1\s*;", "", RegexOptions.IgnoreCase);
+                var cssDataUri = $"data:text/css;charset=utf-8;base64,{Convert.ToBase64String(Encoding.UTF8.GetBytes(css))}";
+
+                foreach (var resourceKey in GetResourceKeys(stylesheet.ContentLocation, stylesheet.ContentId))
+                    resources[resourceKey] = cssDataUri;
+            }
 
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] HTML content length: {htmlContent.Length}");
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Resources count: {resources.Count}");
@@ -192,6 +246,104 @@ public static class MhtmlParser
         {
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Parse error: {ex.Message}");
             return File.ReadAllText(mhtmlPath, Encoding.UTF8);
+        }
+    }
+
+    private static string InlineCssResources(
+        string css,
+        string stylesheetLocation,
+        IReadOnlyDictionary<string, string> resources)
+    {
+        css = Regex.Replace(
+            css,
+            @"url\(\s*(?<value>[^)]*?)\s*\)",
+            match =>
+            {
+                var value = match.Groups["value"].Value.Trim().Trim('"', '\'');
+                var replacement = FindArchivedResource(value, stylesheetLocation, resources);
+                return replacement is null ? match.Value : $"url(\"{replacement}\")";
+            },
+            RegexOptions.IgnoreCase);
+
+        return Regex.Replace(
+            css,
+            @"@import\s+(?<quote>['""])(?<url>[^'""]+)\k<quote>",
+            match =>
+            {
+                var replacement = FindArchivedResource(
+                    match.Groups["url"].Value,
+                    stylesheetLocation,
+                    resources);
+                return replacement is null
+                    ? match.Value
+                    : $"@import url(\"{replacement}\")";
+            },
+            RegexOptions.IgnoreCase);
+    }
+
+    private static string? FindArchivedResource(
+        string reference,
+        string stylesheetLocation,
+        IReadOnlyDictionary<string, string> resources)
+    {
+        if (string.IsNullOrWhiteSpace(reference)
+            || reference.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            || reference.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)
+            || reference.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
+            || reference.StartsWith('#'))
+            return null;
+
+        if (resources.TryGetValue(reference, out var exactMatch))
+            return exactMatch;
+
+        if (Uri.TryCreate(reference, UriKind.Absolute, out var absoluteReference))
+        {
+            foreach (var resource in resources)
+            {
+                if (Uri.TryCreate(resource.Key, UriKind.Absolute, out var resourceUri)
+                    && Uri.Compare(absoluteReference, resourceUri,
+                        UriComponents.HttpRequestUrl | UriComponents.Fragment,
+                        UriFormat.SafeUnescaped,
+                        StringComparison.OrdinalIgnoreCase) == 0)
+                    return resource.Value;
+            }
+
+            return null;
+        }
+
+        if (Uri.TryCreate(stylesheetLocation, UriKind.Absolute, out var stylesheetUri)
+            && Uri.TryCreate(stylesheetUri, reference, out var resolvedReference))
+        {
+            if (resources.TryGetValue(resolvedReference.AbsoluteUri, out var resolvedMatch))
+                return resolvedMatch;
+
+            foreach (var resource in resources)
+            {
+                if (Uri.TryCreate(resource.Key, UriKind.Absolute, out var resourceUri)
+                    && Uri.Compare(resolvedReference, resourceUri,
+                        UriComponents.HttpRequestUrl | UriComponents.Fragment,
+                        UriFormat.SafeUnescaped,
+                        StringComparison.OrdinalIgnoreCase) == 0)
+                    return resource.Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> GetResourceKeys(string contentLocation, string contentId)
+    {
+        if (!string.IsNullOrEmpty(contentLocation))
+        {
+            yield return contentLocation;
+            if (contentLocation.StartsWith("cid:", StringComparison.OrdinalIgnoreCase))
+                yield return contentLocation.Split('@')[0];
+        }
+
+        if (!string.IsNullOrEmpty(contentId))
+        {
+            yield return $"cid:{contentId}";
+            yield return $"cid:{contentId.Split('@')[0]}";
         }
     }
 

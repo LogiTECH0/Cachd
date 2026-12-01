@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="Cachd"
+        Icon="Assets/Logos/logot1.ico"
         Width="1280"
         Height="820"
         MinWidth="850"

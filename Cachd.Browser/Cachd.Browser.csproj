@@ -40,6 +40,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Resource Include="Assets\Logos\logot1.ico" />
     <Content Include="Assets\Logos\logot1.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

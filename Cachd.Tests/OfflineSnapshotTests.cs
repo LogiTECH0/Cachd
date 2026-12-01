@@ -163,6 +163,127 @@ public sealed class OfflineSnapshotTests
         Assert.DoesNotContain("Empty iframe", html);
     }
 
+    [Fact]
+    public void AcceptsHtmlPageThatMentionsMultipartRelatedInItsContent()
+    {
+        const string html = "<!DOCTYPE html><html><body>multipart/related is an HTTP media type.</body></html>";
+
+        Assert.True(MhtmlParser.IsHtmlDocument(html));
+    }
+
+    [Fact]
+    public void RejectsUnparsedMhtmlEvenWhenItContainsAnHtmlPart()
+    {
+        const string mhtml = """
+            MIME-Version: 1.0
+            Content-Type: multipart/related; boundary="snapshot"
+
+            --snapshot
+            Content-Type: text/html
+
+            <html><body>Archived page</body></html>
+            """;
+
+        Assert.False(MhtmlParser.IsHtmlDocument(mhtml));
+    }
+
+    [Fact]
+    public void DetectsChromiumOfflineDinosaurDocument()
+    {
+        const string html = "<!DOCTYPE html><html class=\"offline\"><body>Press space to play<p>No internet</p></body></html>";
+
+        Assert.True(MhtmlParser.IsChromiumErrorDocument(html));
+    }
+
+    [Fact]
+    public void DoesNotTreatOrdinaryOfflineWebsiteAsChromiumError()
+    {
+        const string html = "<!DOCTYPE html><html><body><h1>Available offline</h1><p>Saved page content.</p></body></html>";
+
+        Assert.False(MhtmlParser.IsChromiumErrorDocument(html));
+    }
+
+    [Fact]
+    public void InlinesCssAndItsRelativeImageResources()
+    {
+        using var store = new TemporarySnapshotStore();
+        var path = System.IO.Path.Combine(store.Path, "css-resources.mhtml");
+        File.WriteAllText(path, """
+            From: <Saved by Blink>
+            Snapshot-Content-Location: https://example.test/page
+            MIME-Version: 1.0
+            Content-Type: multipart/related; boundary="snapshot"
+
+            --snapshot
+            Content-Type: text/html; charset="utf-8"
+            Content-Location: https://example.test/page
+            Content-Transfer-Encoding: quoted-printable
+
+            <html><head><link rel="stylesheet" href="cid:style@example"></head><body><div class="hero">Page</div></body></html>
+            --snapshot
+            Content-Type: text/css; charset="utf-8"
+            Content-ID: <style@example>
+            Content-Location: https://example.test/assets/site.css
+            Content-Transfer-Encoding: quoted-printable
+
+            .hero { background-image: url("../img/pattern.png"); }
+            --snapshot
+            Content-Type: image/png
+            Content-ID: <image@example>
+            Content-Location: https://example.test/img/pattern.png
+            Content-Transfer-Encoding: base64
+
+            iVBORw0KGgo=
+            --snapshot--
+            """.Replace("\n", "\r\n", StringComparison.Ordinal));
+
+        var html = MhtmlParser.ExtractHtmlWithResources(path);
+        var stylesheetMatch = System.Text.RegularExpressions.Regex.Match(
+            html,
+            @"href=""data:text/css;charset=utf-8;base64,(?<css>[^""]+)""");
+
+        Assert.True(stylesheetMatch.Success);
+        var stylesheet = System.Text.Encoding.UTF8.GetString(
+            Convert.FromBase64String(stylesheetMatch.Groups["css"].Value));
+        Assert.Contains("data:image/png;base64,iVBORw0KGgo=", stylesheet);
+        Assert.DoesNotContain("../img/pattern.png", stylesheet);
+    }
+
+    [Fact]
+    public void PreservesAndInlinesArchivedJavaScript()
+    {
+        using var store = new TemporarySnapshotStore();
+        var path = System.IO.Path.Combine(store.Path, "javascript.mhtml");
+        File.WriteAllText(path, """
+            From: <Saved by Blink>
+            Snapshot-Content-Location: https://example.test/page
+            MIME-Version: 1.0
+            Content-Type: multipart/related; boundary="snapshot"
+
+            --snapshot
+            Content-Type: text/html; charset="utf-8"
+            Content-Location: https://example.test/page
+
+            <html><head><script src="https://example.test/app.js"></script></head><body><p>Archived page</p></body></html>
+            --snapshot
+            Content-Type: application/javascript; charset="utf-8"
+            Content-Location: https://example.test/app.js
+
+            window.archivedScriptRan = true;
+            --snapshot--
+            """.Replace("\n", "\r\n", StringComparison.Ordinal));
+
+        var html = MhtmlParser.ExtractHtmlWithResources(path);
+
+        var scriptMatch = System.Text.RegularExpressions.Regex.Match(
+            html,
+            @"src=""data:application/javascript;base64,(?<script>[^""]+)""");
+        Assert.True(scriptMatch.Success);
+        var script = System.Text.Encoding.UTF8.GetString(
+            Convert.FromBase64String(scriptMatch.Groups["script"].Value));
+        Assert.Contains("window.archivedScriptRan = true;", script);
+    }
+
     private sealed class TemporarySnapshotStore : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(

@@ -1,6 +1,6 @@
 
 #define MyAppName "Cachd"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0-beta"
 #define MyAppPublisher "Cachd"
 #define MyAppExeName "Cachd.Browser.exe"
 
@@ -34,7 +34,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Створити ярлик на робочому столі"; GroupDescription: "Додаткові параметри:"
 
 [Files]
-Source: "..\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Cachd"; Filename: "{app}\{#MyAppExeName}"

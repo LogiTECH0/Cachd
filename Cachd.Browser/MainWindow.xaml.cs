@@ -7,6 +7,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Windows.Interop;
+using System.Net.NetworkInformation;
 using Cachd.Browser.Handlers;
 using Cachd.Browser.Services;
 using Cachd.Browser.Settings;
@@ -44,6 +45,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         SourceInitialized += (_, _) => AttachMaximizeWorkAreaHook();
 
         CheckRequestContext();
@@ -190,7 +192,12 @@ public partial class MainWindow : Window
 
     private async void OfflineModeToggle_Click(object sender, RoutedEventArgs e)
     {
-        _isOfflineModeEnabled = !_isOfflineModeEnabled;
+        await SetOfflineModeAsync(!_isOfflineModeEnabled);
+    }
+
+    private async Task SetOfflineModeAsync(bool offline)
+    {
+        _isOfflineModeEnabled = offline;
 
         OfflineModeToggleButton.Content = _isOfflineModeEnabled ? "Offline: ON" : "Offline: OFF";
 
@@ -208,6 +215,14 @@ public partial class MainWindow : Window
         {
             await ApplyNetworkModeAsync(tab.Browser, _isOfflineModeEnabled);
         }
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (!e.IsAvailable || !_isOfflineModeEnabled)
+            return;
+
+        Dispatcher.BeginInvoke(new Action(async () => await SetOfflineModeAsync(false)));
     }
 
     private void OnLoadFailed(CefBrowser failedBrowser, string failedUrl)
@@ -346,6 +361,59 @@ public partial class MainWindow : Window
         {
             System.Diagnostics.Debug.WriteLine(ex.Message);
         }
+    }
+
+    private Task<string> ClearBrowsingHistoryAsync()
+    {
+        return Dispatcher.InvokeAsync(async () =>
+        {
+            _visitHistory.Clear();
+            _navigationHistory.Clear();
+            _cacheManager.ClearVisitHistory();
+            SaveVisitHistory();
+            SaveNavigationHistory();
+
+            foreach (var tab in _tabs)
+            {
+                tab.History.Clear();
+                if (tab.Browser.IsBrowserInitialized)
+                {
+                    try
+                    {
+                        await tab.Browser.GetDevToolsClient().Page.ResetNavigationHistoryAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[Cachd History] Could not reset tab history: {ex.Message}");
+                    }
+                }
+
+                if (IsHomePage(tab.CurrentUrl))
+                    UpdateHomePage(tab);
+            }
+
+            return "Browsing history cleared.";
+        }).Task.Unwrap();
+    }
+
+    private Task<string> ClearBrowserCacheAsync()
+    {
+        return Dispatcher.InvokeAsync(async () =>
+        {
+            var browser = _tabs
+                .Select(tab => tab.Browser)
+                .FirstOrDefault(candidate => candidate.IsBrowserInitialized);
+
+            if (browser is null)
+                throw new InvalidOperationException("No initialized browser tab is available.");
+
+            var result = await browser.GetDevToolsClient().Network.ClearBrowserCacheAsync();
+            if (!result.Success)
+                throw new InvalidOperationException("Chromium could not clear its cache.");
+
+            return "Browser cache cleared. Offline snapshots were kept.";
+        }).Task.Unwrap();
     }
 
     private object GetMostVisitedSites()
@@ -491,7 +559,7 @@ public partial class MainWindow : Window
 
         foreach (var tab in _tabs)
         {
-            if (IsHomePage(tab.CurrentUrl))
+            if (IsHomePage(tab.CurrentUrl) || IsOfflinePage(tab.CurrentUrl))
             {
                 var themeName = isLight ? "light" : "dark";
                 tab.Browser.ExecuteScriptAsync(
@@ -521,7 +589,22 @@ public partial class MainWindow : Window
                 catch { return true; }
               }) || document.querySelector('[style]') !== null;
 
-              if (hasAuthorStyles) {
+              const colors = getComputedStyle(document.body || document.documentElement);
+              const background = colors.backgroundColor.match(/[\d.]+/g)?.map(Number) || [];
+              const foreground = colors.color.match(/[\d.]+/g)?.map(Number) || [];
+              const luminance = ([r, g, b]) => {
+                const channel = (value) => {
+                  const normalized = value / 255;
+                  return normalized <= .04045 ? normalized / 12.92 : ((normalized + .055) / 1.055) ** 2.4;
+                };
+                return .2126 * channel(r) + .7152 * channel(g) + .0722 * channel(b);
+              };
+              const hasDarkBackgroundWithDarkText = background.length >= 3
+                && foreground.length >= 3
+                && luminance(background) < .25
+                && luminance(foreground) < .4;
+
+              if (hasAuthorStyles && !hasDarkBackgroundWithDarkText) {
                 existing?.remove();
                 return;
               }
@@ -578,6 +661,11 @@ public partial class MainWindow : Window
             && uri.Host.Equals("home", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsOfflinePage(string? url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && uri.Scheme.Equals("cachd", StringComparison.OrdinalIgnoreCase)
+            && uri.Host.Equals("offline", StringComparison.OrdinalIgnoreCase);
+
     private void OpenLinkInNewTab(string url)
     {
         Dispatcher.BeginInvoke(new Action(() => AddTab(url)));
@@ -595,7 +683,12 @@ public partial class MainWindow : Window
         requestHandler.Attach(browser);
         browser.LifeSpanHandler = new CachdLifeSpanHandler(OpenLinkInNewTab);
 
-        browser.JavascriptObjectRepository.Register("cachdSystem", new CachdSystemBridge());
+        browser.JavascriptObjectRepository.Register(
+            "cachdSystem",
+            new CachdSystemBridge(
+                ClearBrowsingHistoryAsync,
+                ClearBrowserCacheAsync,
+                _offlineCacheBridge.GetCachedPagesJson));
         browser.JavascriptObjectRepository.Register("cachdOffline", _offlineCacheBridge);
         browser.Address = url;
         browser.IsBrowserInitializedChanged += (_, _) =>
@@ -688,6 +781,9 @@ public partial class MainWindow : Window
 
                 if (IsHomePage(loadedUrl))
                     UpdateHomePage(tab);
+                else if (IsOfflinePage(loadedUrl))
+                    tab.Browser.ExecuteScriptAsync(
+                        $"document.documentElement.dataset.theme = '{(App.CurrentSettings.Theme == "light" ? "light" : "dark")}';");
                 else
                     ApplyUnstyledPageTheme(tab, loadedUrl, App.CurrentSettings.Theme == "light");
             })).Task;
@@ -1293,6 +1389,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         BrowserHost.Content = null;
 
         foreach (var tab in _tabs)

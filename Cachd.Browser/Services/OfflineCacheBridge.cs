@@ -38,7 +38,11 @@ public sealed class OfflineCacheBridge
                     continue;
 
                 var page = _cacheManager.GetPage(metadata.Url);
-                var openPath = OfflineSnapshotService.EnsureInteractiveHtml(mhtmlPath) ?? mhtmlPath;
+                var interactiveHtml = OfflineSnapshotService.EnsureInteractiveHtml(mhtmlPath);
+                if (interactiveHtml is null && MhtmlParser.IsChromiumErrorArchive(mhtmlPath))
+                    continue;
+
+                var openPath = interactiveHtml ?? mhtmlPath;
                 pages.Add((page?.LastVisitedAt ?? metadata.SavedAt, new
                     {
                         url = metadata.Url,
@@ -86,6 +90,9 @@ public sealed class OfflineCacheBridge
             return null;
 
         var htmlPath = OfflineSnapshotService.EnsureInteractiveHtml(snapshotPath);
+        if (htmlPath is null && MhtmlParser.IsChromiumErrorArchive(snapshotPath))
+            return null;
+
         return CreateOfflineUrl(htmlPath ?? snapshotPath);
     }
 
