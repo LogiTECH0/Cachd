@@ -8,6 +8,10 @@ public sealed class CachdSystemBridge
     private readonly Func<Task<string>> _clearHistory;
     private readonly Func<Task<string>> _clearCache;
     private readonly Func<string> _getCachedPages;
+    private readonly Func<string, string, bool> _saveOfflineFormState;
+    private readonly Func<string, string> _getOfflineFormState;
+    private readonly Action<string> _clearOfflineFormState;
+    private readonly Action<string> _returnToOnline;
 
     private static readonly JsonSerializerOptions JsonOptions =
         new(JsonSerializerDefaults.Web);
@@ -15,11 +19,19 @@ public sealed class CachdSystemBridge
     public CachdSystemBridge(
         Func<Task<string>> clearHistory,
         Func<Task<string>> clearCache,
-        Func<string> getCachedPages)
+        Func<string> getCachedPages,
+        Func<string, string, bool> saveOfflineFormState,
+        Func<string, string> getOfflineFormState,
+        Action<string> clearOfflineFormState,
+        Action<string> returnToOnline)
     {
         _clearHistory = clearHistory;
         _clearCache = clearCache;
         _getCachedPages = getCachedPages;
+        _saveOfflineFormState = saveOfflineFormState;
+        _getOfflineFormState = getOfflineFormState;
+        _clearOfflineFormState = clearOfflineFormState;
+        _returnToOnline = returnToOnline;
     }
 
     public string GetRecommendedMode()
@@ -62,4 +74,16 @@ public sealed class CachdSystemBridge
 
     public string GetCachedPagesJson()
         => _getCachedPages();
+
+    public bool SaveOfflineFormState(string url, string json)
+        => _saveOfflineFormState(url, json);
+
+    public string GetOfflineFormStateJson(string url)
+        => _getOfflineFormState(url);
+
+    public void ClearOfflineFormState(string url)
+        => _clearOfflineFormState(url);
+
+    public void ReturnToOnline(string url)
+        => _returnToOnline(url);
 }

@@ -86,3 +86,5 @@ desktop.ini
 # Temporary files
 *.user
 *.suo
+# MAN work documents and QA artifacts
+/MAN-work/

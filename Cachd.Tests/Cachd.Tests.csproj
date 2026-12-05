@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <Compile Include="..\Cachd.Browser\Services\OfflineSnapshotResolver.cs" Link="Services\OfflineSnapshotResolver.cs" />
+    <Compile Include="..\Cachd.Browser\Services\OfflineFormStateStore.cs" Link="Services\OfflineFormStateStore.cs" />
     <Compile Include="..\Cachd.Browser\Services\MhtmlParser.cs" Link="Services\MhtmlParser.cs" />
   </ItemGroup>
 

@@ -9,6 +9,7 @@ public sealed class OfflineCacheBridge
 {
     private readonly CacheManager _cacheManager;
     private readonly string _storageDirectory;
+    private readonly OfflineFormStateStore _formStateStore;
 
     public OfflineCacheBridge(CacheManager cacheManager)
     {
@@ -18,6 +19,7 @@ public sealed class OfflineCacheBridge
             "Cachd",
             "OfflinePages"
         );
+        _formStateStore = new OfflineFormStateStore(Path.Combine(_storageDirectory, "FormState"));
     }
 
     public string GetCachedPagesJson()
@@ -94,6 +96,34 @@ public sealed class OfflineCacheBridge
             return null;
 
         return CreateOfflineUrl(htmlPath ?? snapshotPath);
+    }
+
+    public bool SaveOfflineFormState(string url, string json)
+        => _formStateStore.Save(url, json);
+
+    public string GetOfflineFormStateJson(string url)
+        => _formStateStore.Get(url);
+
+    public void ClearOfflineFormState(string url)
+        => _formStateStore.Clear(url);
+
+    public string? GetOriginalUrlForSnapshot(string offlineUrl)
+    {
+        if (!Uri.TryCreate(offlineUrl, UriKind.Absolute, out var uri)
+            || !uri.Scheme.Equals("cachd-mhtml", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var fileName = Uri.UnescapeDataString(uri.Host);
+        if (string.IsNullOrWhiteSpace(fileName))
+            fileName = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
+        fileName = Path.GetFileName(fileName);
+        if (string.IsNullOrWhiteSpace(fileName))
+            return null;
+
+        var path = Path.Combine(_storageDirectory, fileName);
+        if (Path.GetExtension(path).Equals(".html", StringComparison.OrdinalIgnoreCase))
+            path = Path.ChangeExtension(path, ".mhtml");
+        return OfflineSnapshotResolver.ReadMetadata(path)?.Url;
     }
 
     private static string CreateOfflineUrl(string path)

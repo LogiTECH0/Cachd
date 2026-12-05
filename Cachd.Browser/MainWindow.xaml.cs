@@ -29,6 +29,7 @@ public partial class MainWindow : Window
     private readonly List<BrowserTab> _tabs = [];
     private readonly List<string> _visitHistory = [];
     private readonly List<NavigationEvent> _navigationHistory = [];
+    private readonly HashSet<BrowserTab> _pendingOnlineReturns = [];
     private bool _isOfflineModeEnabled;
     private readonly INextPagePredictor _transitionPredictor = new TransitionPredictor();
 
@@ -214,6 +215,21 @@ public partial class MainWindow : Window
         foreach (var tab in _tabs)
         {
             await ApplyNetworkModeAsync(tab.Browser, _isOfflineModeEnabled);
+        }
+
+        if (!offline)
+        {
+            foreach (var tab in _tabs)
+            {
+                var sourceUrl = _offlineCacheBridge.GetOriginalUrlForSnapshot(tab.CurrentUrl ?? string.Empty);
+                if (sourceUrl is not null)
+                {
+                    if (tab.Browser.IsLoading)
+                        _pendingOnlineReturns.Add(tab);
+                    else
+                        tab.Browser.ExecuteScriptAsync("window.cachdReturnOnline?.();");
+                }
+            }
         }
     }
 
@@ -661,6 +677,63 @@ public partial class MainWindow : Window
             && uri.Host.Equals("home", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsOfflineSnapshot(string? url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && uri.Scheme.Equals("cachd-mhtml", StringComparison.OrdinalIgnoreCase);
+
+    private void RestoreOfflineFormState(BrowserTab tab, string onlineUrl, string savedStateJson)
+    {
+        var urlJson = JsonSerializer.Serialize(onlineUrl);
+        var stateJson = JsonSerializer.Serialize(savedStateJson);
+        var script = $$"""
+            (async () => {
+              const url = {{urlJson}};
+              try {
+                const saved = JSON.parse({{stateJson}} || '[]');
+                if (!Array.isArray(saved) || !saved.length) return;
+                const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+                let restored = 0;
+                for (const item of saved) {
+                  if (!item) continue;
+                  let control = item.id ? document.getElementById(item.id) : null;
+                  const matches = el => (el.name || '') === (item.name || '')
+                    && (el.type || el.tagName.toLowerCase()) === item.type;
+                  if (!control || !matches(control)) {
+                    const indexed = controls[item.index];
+                    control = indexed && matches(indexed) ? indexed
+                      : controls.find(el => matches(el)
+                        && (!['checkbox', 'radio'].includes(item.type) || el.value === item.value));
+                  }
+                  if (!control) continue;
+                  if (item.type === 'checkbox' || item.type === 'radio') control.checked = !!item.checked;
+                  else if (item.type === 'select-multiple' && control instanceof HTMLSelectElement) {
+                    const values = new Set(item.values || []);
+                    for (const option of control.options) option.selected = values.has(option.value);
+                  } else if (typeof item.value === 'string' && 'value' in control) {
+                    const prototype = control instanceof HTMLInputElement ? HTMLInputElement.prototype
+                      : control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
+                      : HTMLSelectElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+                    if (setter) setter.call(control, item.value);
+                    else control.value = item.value;
+                  }
+                  control.dispatchEvent(new Event('input', { bubbles: true }));
+                  control.dispatchEvent(new Event('change', { bubbles: true }));
+                  restored++;
+                }
+                if (restored && window.CefSharp?.BindObjectAsync) {
+                  await CefSharp.BindObjectAsync('cachdSystem');
+                  cachdSystem.clearOfflineFormState(url);
+                }
+              } catch (error) {
+                console.warn('[Cachd] Could not restore offline form values', error);
+              }
+            })();
+            """;
+
+        tab.Browser.ExecuteScriptAsync(script);
+    }
+
     private static bool IsOfflinePage(string? url)
         => Uri.TryCreate(url, UriKind.Absolute, out var uri)
             && uri.Scheme.Equals("cachd", StringComparison.OrdinalIgnoreCase)
@@ -688,7 +761,16 @@ public partial class MainWindow : Window
             new CachdSystemBridge(
                 ClearBrowsingHistoryAsync,
                 ClearBrowserCacheAsync,
-                _offlineCacheBridge.GetCachedPagesJson));
+                _offlineCacheBridge.GetCachedPagesJson,
+                _offlineCacheBridge.SaveOfflineFormState,
+                _offlineCacheBridge.GetOfflineFormStateJson,
+                _offlineCacheBridge.ClearOfflineFormState,
+                onlineUrl => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (Uri.TryCreate(onlineUrl, UriKind.Absolute, out var uri)
+                        && uri.Scheme is "http" or "https")
+                        browser.Address = uri.AbsoluteUri;
+                }))));
         browser.JavascriptObjectRepository.Register("cachdOffline", _offlineCacheBridge);
         browser.Address = url;
         browser.IsBrowserInitializedChanged += (_, _) =>
@@ -784,8 +866,21 @@ public partial class MainWindow : Window
                 else if (IsOfflinePage(loadedUrl))
                     tab.Browser.ExecuteScriptAsync(
                         $"document.documentElement.dataset.theme = '{(App.CurrentSettings.Theme == "light" ? "light" : "dark")}';");
+                else if (IsOfflineSnapshot(loadedUrl))
+                {
+                    if (_pendingOnlineReturns.Remove(tab))
+                        tab.Browser.ExecuteScriptAsync("window.cachdReturnOnline?.();");
+                }
                 else
+                {
                     ApplyUnstyledPageTheme(tab, loadedUrl, App.CurrentSettings.Theme == "light");
+                    if (loadedUri is not null && loadedUri.Scheme is "http" or "https")
+                    {
+                        var savedState = _offlineCacheBridge.GetOfflineFormStateJson(loadedUri.AbsoluteUri);
+                        if (savedState != "[]")
+                            RestoreOfflineFormState(tab, loadedUri.AbsoluteUri, savedState);
+                    }
+                }
             })).Task;
 
         };
@@ -877,6 +972,7 @@ public partial class MainWindow : Window
         tab.Browser.TitleChanged -= tab.TitleChangedHandler;
 
         BrowserTabs.Items.Remove(tab.Item);
+        _pendingOnlineReturns.Remove(tab);
         _tabs.Remove(tab);
 
         tab.Browser.Dispose();

@@ -13,7 +13,7 @@ namespace Cachd.Browser.Services;
 public sealed class OfflineSnapshotService
 {
     private readonly string _storageDirectory;
-    private const string FormStateMarker = "data-cachd-local-form-state=\"v4\"";
+    private const string FormStateMarker = "data-cachd-local-form-state=\"v5\"";
     private const string SourceHashMarker = "data-cachd-source-hash=\"";
 
     public OfflineSnapshotService()
@@ -228,7 +228,8 @@ public sealed class OfflineSnapshotService
                 || MhtmlParser.IsChromiumErrorDocument(extractedHtml))
                 return null;
 
-            var preparedHtml = PrepareInteractiveHtml(extractedHtml, snapshotId, sourceHash);
+            var sourceUrl = OfflineSnapshotResolver.ReadSnapshotContentLocation(mhtmlPath) ?? string.Empty;
+            var preparedHtml = PrepareInteractiveHtml(extractedHtml, snapshotId, sourceHash, sourceUrl);
             var temporaryPath = htmlPath + ".tmp";
             File.WriteAllText(temporaryPath, preparedHtml, Encoding.UTF8);
             File.Move(temporaryPath, htmlPath, overwrite: true);
@@ -242,7 +243,7 @@ public sealed class OfflineSnapshotService
         }
     }
 
-    private static string PrepareInteractiveHtml(string html, string snapshotId, string sourceHash)
+    private static string PrepareInteractiveHtml(string html, string snapshotId, string sourceHash, string sourceUrl)
     {
         html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*>[\s\S]*?</\1\s*>", "", RegexOptions.IgnoreCase);
         html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*/?>", "", RegexOptions.IgnoreCase);
@@ -260,7 +261,8 @@ public sealed class OfflineSnapshotService
 
         var script = FormStateScript
             .Replace("__SNAPSHOT_ID__", snapshotId, StringComparison.Ordinal)
-            .Replace("__SOURCE_HASH__", sourceHash, StringComparison.Ordinal);
+            .Replace("__SOURCE_HASH__", sourceHash, StringComparison.Ordinal)
+            .Replace("__SOURCE_URL_JSON__", JsonSerializer.Serialize(sourceUrl), StringComparison.Ordinal);
         const string offlinePolicy = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; worker-src 'none'\">";
         var headEnd = html.LastIndexOf("</head>", StringComparison.OrdinalIgnoreCase);
         if (headEnd >= 0)
@@ -274,11 +276,22 @@ public sealed class OfflineSnapshotService
     }
 
     private const string FormStateScript = """
-        <script data-cachd-local-form-state="v4" data-cachd-source-hash="__SOURCE_HASH__">
+        <script data-cachd-local-form-state="v5" data-cachd-source-hash="__SOURCE_HASH__">
         (() => {
           const storageKey = 'cachd-form-state-v1:__SNAPSHOT_ID__';
+          const sourceUrl = __SOURCE_URL_JSON__;
           const excluded = /password|passwd|passcode|secret|token|auth|csrf|cookie|credit|card|cvv|cvc|ssn|social.?security|one.?time.?code|(^|[^a-z])otp([^a-z]|$)|(^|[^a-z])pin([^a-z]|$)/i;
-          const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+          const controls = () => Array.from(document.querySelectorAll('input, textarea, select'));
+          let bridgeSave = Promise.resolve();
+          let saveTimer;
+          const persistNative = (json) => {
+            if (!window.CefSharp?.BindObjectAsync || !sourceUrl) return Promise.resolve();
+            bridgeSave = bridgeSave.catch(() => {})
+              .then(() => CefSharp.BindObjectAsync('cachdSystem'))
+              .then(() => cachdSystem.saveOfflineFormState(sourceUrl, json))
+              .then((saved) => { if (!saved) throw new Error('Native form state save rejected'); });
+            return bridgeSave;
+          };
           const eligible = (el) => {
             const type = (el.type || '').toLowerCase();
             const identity = `${el.name || ''} ${el.id || ''} ${el.autocomplete || ''}`;
@@ -286,25 +299,31 @@ public sealed class OfflineSnapshotService
               && !['password', 'hidden', 'file', 'submit', 'button', 'reset', 'image'].includes(type)
               && !el.disabled;
           };
-          const save = () => {
+          const save = (flushNative = false) => {
             try {
-              const state = controls.map((el, index) => {
+              const state = controls().map((el, index) => {
                 if (!eligible(el)) return null;
                 if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type))
-                  return { index, type: el.type, name: el.name, checked: el.checked };
+                  return { index, id: el.id, type: el.type, name: el.name, value: el.value, checked: el.checked };
                 if (el instanceof HTMLSelectElement && el.multiple)
-                  return { index, type: 'select-multiple', name: el.name,
+                  return { index, id: el.id, type: 'select-multiple', name: el.name,
                     values: Array.from(el.selectedOptions, option => option.value) };
-                return { index, type: el.type || el.tagName.toLowerCase(), name: el.name,
+                return { index, id: el.id, type: el.type || el.tagName.toLowerCase(), name: el.name,
                   value: String(el.value || '').slice(0, 50000) };
               });
               const json = JSON.stringify(state);
               if (json.length > 900000) throw new Error('Form data is too large');
               localStorage.setItem(storageKey, json);
+              clearTimeout(saveTimer);
+              if (flushNative) return persistNative(json);
+              saveTimer = setTimeout(() => persistNative(json).catch(error =>
+                console.warn('[Cachd Offline] Form state sync failed', error)), 200);
               message.textContent = 'Form values saved on this device';
+              return Promise.resolve();
             } catch (error) {
               message.textContent = 'Could not save form values';
               console.warn('[Cachd Offline] Form state save failed', error);
+              if (flushNative) throw error;
             }
           };
           const host = document.createElement('div');
@@ -324,7 +343,10 @@ public sealed class OfflineSnapshotService
           clear.addEventListener('click', () => {
             try {
               localStorage.removeItem(storageKey);
-              for (const el of controls) {
+              if (sourceUrl && window.CefSharp?.BindObjectAsync)
+                CefSharp.BindObjectAsync('cachdSystem')
+                  .then(() => cachdSystem.clearOfflineFormState(sourceUrl));
+              for (const el of controls()) {
                 if (!eligible(el)) continue;
                 if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type)) el.checked = false;
                 else if (el instanceof HTMLSelectElement) el.selectedIndex = -1;
@@ -341,7 +363,7 @@ public sealed class OfflineSnapshotService
             const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
             if (saved.length) message.textContent = 'Restored saved values from this device';
             for (const item of saved) {
-              const el = controls[item.index];
+              const el = controls()[item.index];
               if (!el || !eligible(el) || el.type !== item.type || (el.name || '') !== item.name) continue;
               if (item.type === 'checkbox' || item.type === 'radio') el.checked = !!item.checked;
               else if (item.type === 'select-multiple') {
@@ -349,16 +371,30 @@ public sealed class OfflineSnapshotService
                 for (const option of el.options) option.selected = values.has(option.value);
               } else if (typeof item.value === 'string') el.value = item.value;
             }
+            if (saved.length && sourceUrl)
+              persistNative(JSON.stringify(saved)).catch(error =>
+                console.warn('[Cachd Offline] Could not restore form state to local storage', error));
           } catch (error) {
             message.textContent = 'Local form storage is unavailable';
             console.warn('[Cachd Offline] Form state restore failed', error);
           }
 
           document.body.append(host);
-          document.addEventListener('input', save, true);
-          document.addEventListener('change', save, true);
-          document.addEventListener('submit', save, true);
-          window.addEventListener('pagehide', save);
+          window.cachdReturnOnline = async () => {
+            if (!sourceUrl) return;
+            try {
+              await save(true);
+              await CefSharp.BindObjectAsync('cachdSystem');
+              cachdSystem.returnToOnline(sourceUrl);
+            } catch (error) {
+              message.textContent = 'Could not transfer offline form changes';
+              console.warn('[Cachd Offline] Could not return online with saved form data', error);
+            }
+          };
+          document.addEventListener('input', () => save(), true);
+          document.addEventListener('change', () => save(), true);
+          document.addEventListener('submit', () => save(true), true);
+          window.addEventListener('pagehide', () => save(true));
         })();
         </script>
         """;
