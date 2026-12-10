@@ -1,5 +1,4 @@
 using Cachd.Core;
-
 namespace Cachd.Prediction;
 
 public sealed class TransitionPredictor : INextPagePredictor

@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private readonly List<NavigationEvent> _navigationHistory = [];
     private readonly HashSet<BrowserTab> _pendingOnlineReturns = [];
     private bool _isOfflineModeEnabled;
+    private readonly SemaphoreSlim _offlineModeTransition = new(1, 1);
     private readonly INextPagePredictor _transitionPredictor = new TransitionPredictor();
 
     private readonly INextPagePredictor _baselinePredictor = new MostFrequentPredictor();
@@ -198,38 +199,53 @@ public partial class MainWindow : Window
 
     private async Task SetOfflineModeAsync(bool offline)
     {
-        _isOfflineModeEnabled = offline;
-
-        OfflineModeToggleButton.Content = _isOfflineModeEnabled ? "Offline: ON" : "Offline: OFF";
-
-        OfflineModeToggleButton.Foreground = _isOfflineModeEnabled
-            ? new SolidColorBrush(Color.FromRgb(217, 177, 65))
-            : new SolidColorBrush(Color.FromRgb(170, 180, 186));
-
-        OfflineModeToggleButton.BorderBrush = _isOfflineModeEnabled
-            ? new SolidColorBrush(Color.FromRgb(217, 177, 65))
-            : new SolidColorBrush(Color.FromRgb(52, 67, 75));
-
-        _preloadExecutor?.SetPaused(_isOfflineModeEnabled);
-
-        foreach (var tab in _tabs)
+        await _offlineModeTransition.WaitAsync();
+        try
         {
-            await ApplyNetworkModeAsync(tab.Browser, _isOfflineModeEnabled);
-        }
+            _isOfflineModeEnabled = offline;
 
-        if (!offline)
-        {
-            foreach (var tab in _tabs)
+            OfflineModeToggleButton.Content = _isOfflineModeEnabled ? "Offline: ON" : "Offline: OFF";
+
+            OfflineModeToggleButton.Foreground = _isOfflineModeEnabled
+                ? new SolidColorBrush(Color.FromRgb(217, 177, 65))
+                : new SolidColorBrush(Color.FromRgb(170, 180, 186));
+
+            OfflineModeToggleButton.BorderBrush = _isOfflineModeEnabled
+                ? new SolidColorBrush(Color.FromRgb(217, 177, 65))
+                : new SolidColorBrush(Color.FromRgb(52, 67, 75));
+
+            _preloadExecutor?.SetPaused(_isOfflineModeEnabled);
+            var tabs = _tabs.ToArray();
+
+            foreach (var tab in tabs)
             {
-                var sourceUrl = _offlineCacheBridge.GetOriginalUrlForSnapshot(tab.CurrentUrl ?? string.Empty);
-                if (sourceUrl is not null)
+                if (!_tabs.Contains(tab))
+                    continue;
+
+                await ApplyNetworkModeAsync(tab.Browser, _isOfflineModeEnabled);
+            }
+
+            if (!offline)
+            {
+                foreach (var tab in tabs)
                 {
-                    if (tab.Browser.IsLoading)
-                        _pendingOnlineReturns.Add(tab);
-                    else
-                        tab.Browser.ExecuteScriptAsync("window.cachdReturnOnline?.();");
+                    if (!_tabs.Contains(tab))
+                        continue;
+
+                    var sourceUrl = _offlineCacheBridge.GetOriginalUrlForSnapshot(tab.CurrentUrl ?? string.Empty);
+                    if (sourceUrl is not null)
+                    {
+                        if (tab.Browser.IsLoading)
+                            _pendingOnlineReturns.Add(tab);
+                        else
+                            tab.Browser.ExecuteScriptAsync("window.cachdReturnOnline?.();");
+                    }
                 }
             }
+        }
+        finally
+        {
+            _offlineModeTransition.Release();
         }
     }
 
