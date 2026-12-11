@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -90,10 +91,10 @@ public static class MhtmlParser
                 var headers = part.Substring(0, headerEnd);
                 var body = part.Substring(headerEnd + (part.IndexOf("\r\n\r\n") != -1 ? 4 : 2));
 
-                var contentTypeMatch = Regex.Match(headers, @"Content-Type:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
-                var contentLocationMatch = Regex.Match(headers, @"Content-Location:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
-                var contentIdMatch = Regex.Match(headers, @"Content-ID:\s*<([^>]+)>", RegexOptions.IgnoreCase);
-                var contentTransferEncodingMatch = Regex.Match(headers, @"Content-Transfer-Encoding:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+                var contentTypeMatch = Regex.Match(headers, @"(?im)^Content-Type:\s*([^\r\n]+)");
+                var contentLocationMatch = Regex.Match(headers, @"(?im)^Content-Location:\s*([^\r\n]+)");
+                var contentIdMatch = Regex.Match(headers, @"(?im)^Content-ID:\s*<([^>]+)>");
+                var contentTransferEncodingMatch = Regex.Match(headers, @"(?im)^Content-Transfer-Encoding:\s*([^\r\n]+)");
 
                 var contentType = contentTypeMatch.Success ? contentTypeMatch.Groups[1].Value.Trim() : "";
                 var textEncoding = GetTextEncoding(headers);
@@ -211,32 +212,7 @@ public static class MhtmlParser
                 System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] HTML CID reference: {match.Value}");
             }
 
-            foreach (var resource in resources)
-            {
-                var url = resource.Key;
-                var dataUri = resource.Value;
-
-                System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Inlining resource: {url} -> {dataUri.Substring(0, Math.Min(50, dataUri.Length))}...");
-
-                var originalLength = htmlContent.Length;
-                htmlContent = htmlContent.Replace(url, dataUri);
-                if (htmlContent.Length != originalLength)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Replaced {url} successfully");
-                }
-                
-                var urlWithoutProtocol = url.Replace("http://", "").Replace("https://", "");
-                htmlContent = htmlContent.Replace(urlWithoutProtocol, dataUri);
-
-                if (url.StartsWith("cid:", StringComparison.OrdinalIgnoreCase))
-                {
-                    var cid = url.Substring(4);
-                    htmlContent = htmlContent.Replace($"cid:{cid}", dataUri);
-                    htmlContent = htmlContent.Replace($"url(cid:{cid})", $"url({dataUri})");
-                    htmlContent = htmlContent.Replace($"url(\"cid:{cid}\")", $"url(\"{dataUri}\")");
-                    htmlContent = htmlContent.Replace($"url('cid:{cid}')", $"url('{dataUri}')");
-                }
-            }
+            htmlContent = InlineHtmlResources(htmlContent, snapshotUrl, resources);
 
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Parsed and inlined {resources.Count} resources");
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Final HTML length: {htmlContent.Length}");
@@ -281,6 +257,104 @@ public static class MhtmlParser
             RegexOptions.IgnoreCase);
     }
 
+    private static string InlineHtmlResources(
+        string html,
+        string? documentLocation,
+        IReadOnlyDictionary<string, string> resources)
+    {
+        html = Regex.Replace(
+            html,
+            @"(?is)(?<open><style\b[^>]*>)(?<css>.*?)(?<close></style\s*>)",
+            match => match.Groups["open"].Value
+                + InlineCssResources(match.Groups["css"].Value, documentLocation ?? string.Empty, resources)
+                + match.Groups["close"].Value,
+            RegexOptions.IgnoreCase);
+
+        html = Regex.Replace(
+            html,
+            @"(?is)(?<prefix>\bstyle\s*=\s*)(?<quote>['""'])(?<css>.*?)\k<quote>",
+            match => match.Groups["prefix"].Value
+                + match.Groups["quote"].Value
+                + InlineCssResources(match.Groups["css"].Value, documentLocation ?? string.Empty, resources)
+                + match.Groups["quote"].Value,
+            RegexOptions.IgnoreCase);
+
+        return Regex.Replace(
+            html,
+            @"(?is)<(?<tag>img|source|video|audio|track|script|link|image|use|input)\b[^>]*>",
+            match => InlineHtmlTagResources(match.Value, match.Groups["tag"].Value, documentLocation, resources),
+            RegexOptions.IgnoreCase);
+    }
+
+    private static string InlineHtmlTagResources(
+        string tagMarkup,
+        string tagName,
+        string? documentLocation,
+        IReadOnlyDictionary<string, string> resources)
+    {
+        var tag = tagName.ToLowerInvariant();
+        var isLinkStylesheet = tag == "link"
+            && Regex.IsMatch(tagMarkup, @"\brel\s*=\s*(['""])[^'""]*\bstylesheet\b[^'""]*\1", RegexOptions.IgnoreCase);
+        var supportsHref = tag is "image" or "use" || isLinkStylesheet;
+        var supportsSrcset = tag is "img" or "source";
+
+        tagMarkup = Regex.Replace(
+            tagMarkup,
+            @"(?<prefix>\b(?<name>src|poster|href|xlink:href)\s*=\s*)(?<quote>['""])(?<url>.*?)\k<quote>",
+            match =>
+            {
+                var attribute = match.Groups["name"].Value;
+                var allowed = attribute.Equals("src", StringComparison.OrdinalIgnoreCase)
+                    || attribute.Equals("poster", StringComparison.OrdinalIgnoreCase)
+                    || (supportsHref && attribute.Equals("href", StringComparison.OrdinalIgnoreCase))
+                    || (supportsHref && attribute.Equals("xlink:href", StringComparison.OrdinalIgnoreCase));
+                if (!allowed)
+                    return match.Value;
+
+                var replacement = FindArchivedResource(
+                    WebUtility.HtmlDecode(match.Groups["url"].Value.Trim()),
+                    documentLocation ?? string.Empty,
+                    resources);
+                return replacement is null
+                    ? match.Value
+                    : match.Groups["prefix"].Value + match.Groups["quote"].Value
+                        + replacement + match.Groups["quote"].Value;
+            },
+            RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+        if (supportsSrcset)
+        {
+            tagMarkup = Regex.Replace(
+                tagMarkup,
+                @"(?<prefix>\bsrcset\s*=\s*)(?<quote>['""])(?<value>.*?)\k<quote>",
+                match => match.Groups["prefix"].Value + match.Groups["quote"].Value
+                    + InlineSrcSet(match.Groups["value"].Value, documentLocation, resources)
+                    + match.Groups["quote"].Value,
+                RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        }
+
+        return tagMarkup;
+    }
+
+    private static string InlineSrcSet(
+        string srcSet,
+        string? documentLocation,
+        IReadOnlyDictionary<string, string> resources)
+    {
+        return Regex.Replace(
+            srcSet,
+            @"(?<prefix>^|,\s*)(?<url>[^\s,]+)",
+            match =>
+            {
+                var replacement = FindArchivedResource(
+                    WebUtility.HtmlDecode(match.Groups["url"].Value),
+                    documentLocation ?? string.Empty,
+                    resources);
+                return match.Groups["prefix"].Value + (replacement ?? match.Groups["url"].Value);
+            },
+            RegexOptions.IgnoreCase);
+    }
+
     private static string? FindArchivedResource(
         string reference,
         string stylesheetLocation,
@@ -296,7 +370,8 @@ public static class MhtmlParser
         if (resources.TryGetValue(reference, out var exactMatch))
             return exactMatch;
 
-        if (Uri.TryCreate(reference, UriKind.Absolute, out var absoluteReference))
+        if (Uri.TryCreate(reference, UriKind.Absolute, out var absoluteReference)
+            && absoluteReference.Scheme is "http" or "https" or "cid")
         {
             foreach (var resource in resources)
             {
@@ -430,8 +505,13 @@ public static class MhtmlParser
             "image/jpeg" => "image/jpeg",
             "image/gif" => "image/gif",
             "image/svg+xml" => "image/svg+xml",
+            "image/webp" => "image/webp",
+            "image/avif" => "image/avif",
             "font/woff" => "font/woff",
             "font/woff2" => "font/woff2",
+            "application/font-woff" or "application/x-font-woff" => "font/woff",
+            "application/font-woff2" or "application/x-font-woff2" => "font/woff2",
+            "application/x-font-ttf" => "font/ttf",
             _ => mimeType
         };
     }

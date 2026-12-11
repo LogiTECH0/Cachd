@@ -13,7 +13,7 @@ namespace Cachd.Browser.Services;
 public sealed class OfflineSnapshotService
 {
     private readonly string _storageDirectory;
-    private const string FormStateMarker = "data-cachd-local-form-state=\"v5\"";
+    private const string FormStateMarker = "data-cachd-local-form-state=\"v7\"";
     private const string SourceHashMarker = "data-cachd-source-hash=\"";
 
     public OfflineSnapshotService()
@@ -70,6 +70,17 @@ public sealed class OfflineSnapshotService
 
         try
         {
+            await PrepareResourcesForSnapshotAsync(browser);
+            if (!string.Equals(
+                    cefBrowser.MainFrame?.Url,
+                    uri.AbsoluteUri,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "[Cachd Offline] Snapshot preparation cancelled because navigation changed.");
+                return null;
+            }
+
             System.Diagnostics.Debug.WriteLine(
                 $"[Cachd Offline] MHTML save - Calling DevTools");
 
@@ -187,6 +198,163 @@ public sealed class OfflineSnapshotService
         }
     }
 
+    private static async Task PrepareResourcesForSnapshotAsync(ChromiumWebBrowser browser)
+    {
+        const string prepareScript = """
+            (() => {
+              window.__cachdSnapshotPreparationComplete = false;
+              (async () => {
+                try {
+                  const images = Array.from(document.images);
+                  for (const image of images) {
+                    if (image.loading === 'lazy') image.loading = 'eager';
+                  }
+
+                  // Chromium's MHTML capture can omit web fonts even when their CSS
+                  // stylesheets are present. Download @font-face sources while online
+                  // and add data-URI copies to the document before taking the snapshot.
+                  const fontStylesheets = await Promise.all(Array.from(document.styleSheets, async sheet => {
+                    try {
+                      return {
+                        css: Array.from(sheet.cssRules, rule => rule.cssText).join('\n'),
+                        base: sheet.href || document.baseURI
+                      };
+                    } catch {
+                      if (!sheet.href) return { css: '', base: document.baseURI };
+                      try {
+                        const response = await fetch(sheet.href, { signal: AbortSignal.timeout(2500) });
+                        return {
+                          css: response.ok ? await response.text() : '',
+                          base: sheet.href
+                        };
+                      } catch {
+                        return { css: '', base: sheet.href };
+                      }
+                    }
+                  }));
+                  const fontFaces = fontStylesheets.flatMap(sheet =>
+                    Array.from(sheet.css.matchAll(/@font-face\s*\{[^}]*\}/gi), match => ({
+                      face: match[0], base: sheet.base
+                    })));
+                  const embeddedFontFaces = await Promise.all(fontFaces.map(async ({ face, base }) => {
+                    const urls = Array.from(face.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi));
+                    let embedded = false;
+                    let result = face;
+                    for (const match of urls) {
+                      const source = match[2].trim();
+                      if (!source || /^(data:|blob:)/i.test(source)) continue;
+                      let fontUrl;
+                      try { fontUrl = new URL(source, base).href; } catch { continue; }
+                      try {
+                        const response = await fetch(fontUrl, { signal: AbortSignal.timeout(2500) });
+                        if (!response.ok) continue;
+                        const bytes = new Uint8Array(await response.arrayBuffer());
+                        let binary = '';
+                        for (let offset = 0; offset < bytes.length; offset += 0x8000)
+                          binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+                        const extension = new URL(fontUrl).pathname.split('.').pop().toLowerCase();
+                        const mime = response.headers.get('content-type')?.split(';')[0]
+                          || ({woff2:'font/woff2', woff:'font/woff', ttf:'font/ttf', otf:'font/otf', eot:'application/vnd.ms-fontobject'}[extension])
+                          || 'application/octet-stream';
+                        const dataUrl = `data:${mime};base64,${btoa(binary)}`;
+                        result = result.replace(match[0], `url("${dataUrl}")`);
+                        embedded = true;
+                      } catch { /* Keep the original URL if this font cannot be fetched. */ }
+                    }
+                    return embedded ? result : '';
+                  }));
+                  const embeddedFaces = embeddedFontFaces.filter(Boolean);
+                  if (embeddedFaces.length) {
+                    const style = document.createElement('style');
+                    style.setAttribute('data-cachd-embedded-fonts', 'v1');
+                    style.textContent = embeddedFaces.join('\n');
+                    (document.head || document.documentElement).appendChild(style);
+                    await Promise.race([
+                      Promise.allSettled(embeddedFaces.map(face => {
+                        const family = face.match(/font-family\s*:\s*(['"]?)([^;'"]+)\1/i)?.[2]?.trim();
+                        const weight = face.match(/font-weight\s*:\s*([^;]+);?/i)?.[1]?.trim() || '400';
+                        return family ? document.fonts.load(`${weight} 16px "${family}"`) : Promise.resolve();
+                      })),
+                      new Promise(resolve => setTimeout(resolve, 2500))
+                    ]);
+                  }
+
+                  const visibleVideos = Array.from(document.querySelectorAll('video'))
+                    .filter(video => {
+                      const rect = video.getBoundingClientRect();
+                      return rect.bottom > 0 && rect.right > 0
+                        && rect.top < innerHeight && rect.left < innerWidth;
+                    }).slice(0, 1);
+                  for (const video of visibleVideos) {
+                    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+                      video.preload = 'auto';
+                      video.load();
+                    }
+                  }
+
+                  const timeout = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                  const imageAndFontLoads = Promise.allSettled([
+                    document.fonts?.ready || Promise.resolve(),
+                    ...images.filter(image => image.currentSrc || image.src)
+                      .map(image => image.decode ? image.decode() : Promise.resolve())
+                  ]);
+                  const videoLoads = Promise.allSettled(visibleVideos.map(video =>
+                    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+                      ? Promise.resolve()
+                      : new Promise(resolve => {
+                          video.addEventListener('loadeddata', resolve, { once: true });
+                          video.addEventListener('error', resolve, { once: true });
+                        })));
+
+                  await Promise.race([imageAndFontLoads, timeout(3500)]);
+                  await Promise.race([videoLoads, timeout(1800)]);
+                } catch (error) {
+                  console.warn('[Cachd Offline] Resource preparation failed', error);
+                } finally {
+                  window.__cachdSnapshotPreparationComplete = true;
+                }
+              })();
+              return true;
+            })();
+            """;
+
+        try
+        {
+            var frame = browser.GetBrowser()?.MainFrame;
+            if (frame is null)
+                return;
+
+            var response = await frame.EvaluateScriptAsync(prepareScript);
+            if (!response.Success)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Cachd Offline] Could not start resource preparation: {response.Message}");
+                return;
+            }
+
+            for (var attempt = 0; attempt < 60; attempt++)
+            {
+                var completed = await frame.EvaluateScriptAsync(
+                    "window.__cachdSnapshotPreparationComplete === true");
+                if (completed.Success && Equals(completed.Result, true))
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        "[Cachd Offline] Lazy images, visible video, and fonts prepared for snapshot.");
+                    return;
+                }
+
+                await Task.Delay(100);
+            }
+
+            System.Diagnostics.Debug.WriteLine(
+                "[Cachd Offline] Resource preparation timed out; capturing currently loaded content.");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Could not prepare lazy resources: {ex.Message}");
+        }
+    }
+
     private static bool LooksLikeHtmlDocument(string content)
         => MhtmlParser.IsHtmlDocument(content);
 
@@ -276,7 +444,7 @@ public sealed class OfflineSnapshotService
     }
 
     private const string FormStateScript = """
-        <script data-cachd-local-form-state="v5" data-cachd-source-hash="__SOURCE_HASH__">
+        <script data-cachd-local-form-state="v7" data-cachd-source-hash="__SOURCE_HASH__">
         (() => {
           const storageKey = 'cachd-form-state-v1:__SNAPSHOT_ID__';
           const sourceUrl = __SOURCE_URL_JSON__;

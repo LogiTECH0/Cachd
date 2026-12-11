@@ -114,6 +114,9 @@ public sealed class SettingsStore
         settings.Theme = settings.Theme is "light" or "dark"
             ? settings.Theme
             : "dark";
+        settings.WindowControls = settings.WindowControls is "traffic" or "windows"
+            ? settings.WindowControls
+            : "traffic";
         settings.CacheBudgetMb = Math.Clamp(
             settings.CacheBudgetMb, 100, 1000);
 

@@ -250,6 +250,74 @@ public sealed class OfflineSnapshotTests
     }
 
     [Fact]
+    public void DoesNotTreatSnapshotLocationAsAResourceAndInlinesDocumentImageUrls()
+    {
+        using var store = new TemporarySnapshotStore();
+        var path = System.IO.Path.Combine(store.Path, "root-location.mhtml");
+        File.WriteAllText(path, """
+            From: <Saved by Blink>
+            Snapshot-Content-Location: https://example.test/
+            MIME-Version: 1.0
+            Content-Type: multipart/related; boundary="snapshot"
+
+            --snapshot
+            Content-Type: text/html; charset="utf-8"
+            Content-Location: https://example.test/
+
+            <html><body><img src="/images/logo.png"><a href="https://example.test/sign-in">Sign in</a></body></html>
+            --snapshot
+            Content-Type: image/png
+            Content-Location: https://example.test/images/logo.png
+            Content-Transfer-Encoding: base64
+
+            iVBORw0KGgo=
+            --snapshot--
+            """.Replace("\n", "\r\n", StringComparison.Ordinal));
+
+        var html = MhtmlParser.ExtractHtmlWithResources(path);
+
+        Assert.Contains("src=\"data:image/png;base64,iVBORw0KGgo=\"", html);
+        Assert.Contains("href=\"https://example.test/sign-in\"", html);
+        Assert.DoesNotContain("data:multipart/related", html);
+    }
+
+    [Fact]
+    public void InlinesArchivedImageCandidatesFromSrcSet()
+    {
+        using var store = new TemporarySnapshotStore();
+        var path = System.IO.Path.Combine(store.Path, "srcset.mhtml");
+        File.WriteAllText(path, """
+            From: <Saved by Blink>
+            Snapshot-Content-Location: https://example.test/
+            MIME-Version: 1.0
+            Content-Type: multipart/related; boundary="snapshot"
+
+            --snapshot
+            Content-Type: text/html; charset="utf-8"
+            Content-Location: https://example.test/
+
+            <html><body><img srcset="/images/small.png 1x, /images/large.png 2x" alt="responsive"></body></html>
+            --snapshot
+            Content-Type: image/png
+            Content-Location: https://example.test/images/small.png
+            Content-Transfer-Encoding: base64
+
+            c21hbGw=
+            --snapshot
+            Content-Type: image/png
+            Content-Location: https://example.test/images/large.png
+            Content-Transfer-Encoding: base64
+
+            bGFyZ2U=
+            --snapshot--
+            """.Replace("\n", "\r\n", StringComparison.Ordinal));
+
+        var html = MhtmlParser.ExtractHtmlWithResources(path);
+
+        Assert.Contains("srcset=\"data:image/png;base64,c21hbGw= 1x, data:image/png;base64,bGFyZ2U= 2x\"", html);
+    }
+
+    [Fact]
     public void PreservesAndInlinesArchivedJavaScript()
     {
         using var store = new TemporarySnapshotStore();

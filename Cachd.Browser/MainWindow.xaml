@@ -13,6 +13,7 @@
         Background="{DynamicResource WindowBackgroundBrush}"
         Foreground="{DynamicResource PrimaryTextBrush}"
         PreviewKeyDown="Window_PreviewKeyDown"
+        StateChanged="MainWindow_StateChanged"
         FontFamily="{StaticResource AppFont}">
 
     <shell:WindowChrome.WindowChrome>
@@ -61,6 +62,50 @@
                         <ContentPresenter
                             HorizontalAlignment="Center"
                             VerticalAlignment="Center"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="WindowsCaptionButton" TargetType="Button">
+            <Setter Property="Width" Value="46"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonBackground" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonBackground" Property="Background" Value="{DynamicResource ControlHoverBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="WindowsCloseButton" TargetType="Button" BasedOn="{StaticResource WindowsCaptionButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ButtonBackground" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ButtonBackground" Property="Background" Value="#C42B1C"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -198,7 +243,8 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <StackPanel Orientation="Horizontal"
+                    <StackPanel x:Name="TrafficWindowControls"
+                                Orientation="Horizontal"
                                 VerticalAlignment="Center">
 
                         <Button Style="{StaticResource TrafficButton}"
@@ -230,6 +276,28 @@
                                      Fill="#28C840"/>
                         </Button>
 
+                    </StackPanel>
+
+                    <StackPanel x:Name="WindowsWindowControls"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                        <Button Style="{StaticResource WindowsCaptionButton}"
+                                Content="&#xE921;"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="MinimizeWindow_Click"
+                                ToolTip="Згорнути"/>
+                        <Button x:Name="WindowsMaximizeButton"
+                                Style="{StaticResource WindowsCaptionButton}"
+                                Content="&#xE922;"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="MaximizeWindow_Click"
+                                ToolTip="Розгорнути"/>
+                        <Button Style="{StaticResource WindowsCloseButton}"
+                                Content="&#xE8BB;"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="CloseWindow_Click"
+                                ToolTip="Закрити"/>
                     </StackPanel>
 
                     <TextBlock Grid.Column="1"

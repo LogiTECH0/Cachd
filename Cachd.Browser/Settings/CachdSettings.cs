@@ -11,5 +11,6 @@ public sealed class CachdSettings
     public bool ManualOverride { get; set; } = false;
     public string StartupPage { get; set; } = "home";
     public string Theme { get; set; } = "dark";
+    public string WindowControls { get; set; } = "traffic";
     public string Language { get; set; } = "uk";
 }

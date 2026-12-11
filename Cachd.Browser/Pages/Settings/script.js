@@ -6,6 +6,7 @@ const cacheBudget = document.getElementById("cacheBudget");
 const parallelPreloads = document.getElementById("parallelPreloads");
 const startupPage = document.getElementById("startupPage");
 const theme = document.getElementById("theme");
+const windowControls = document.getElementById("windowControls");
 const customNote = document.getElementById("customNote");
 
 const presets = {
@@ -37,6 +38,7 @@ const defaultSettings = {
   manualOverride: false,
   startupPage: "home",
   theme: "dark",
+  windowControls: "traffic",
 };
 
 let settings = { ...defaultSettings };
@@ -52,6 +54,7 @@ function fromBridgeSettings(data) {
     manualOverride: data.manualOverride ?? false,
     startupPage: data.startupPage ?? "home",
     theme: data.theme ?? "dark",
+    windowControls: data.windowControls ?? "traffic",
   };
 }
 
@@ -65,6 +68,7 @@ function toBridgeSettings() {
     manualOverride: settings.manualOverride,
     startupPage: settings.startupPage,
     theme: settings.theme,
+    windowControls: settings.windowControls,
   };
 }
 
@@ -93,6 +97,7 @@ function renderSettings() {
   parallelPreloads.value = String(settings.parallelPreloads);
   startupPage.value = settings.startupPage;
   theme.value = settings.theme;
+  windowControls.value = settings.windowControls;
   document.documentElement.dataset.theme = settings.theme;
 
   modeCards.forEach((card) => {
@@ -223,6 +228,10 @@ modeCards.forEach((card) => {
 
 startupPage.addEventListener("change", updateStartupPage);
 theme.addEventListener("change", updateTheme);
+windowControls.addEventListener("change", async () => {
+  settings.windowControls = windowControls.value;
+  await saveSettings();
+});
 
 const systemRam = document.getElementById("systemRam");
 const systemRecommended = document.getElementById("systemRecommended");

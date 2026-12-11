@@ -520,6 +520,7 @@ public partial class MainWindow : Window
     private void ApplyRuntimeSettings(CachdSettings settings)
     {
         ApplyTheme(settings.Theme);
+        ApplyWindowControls(settings.WindowControls);
         Strings.Language = settings.Language;
         _currentProfile = CreateResourceProfile(settings);
 
@@ -542,6 +543,31 @@ public partial class MainWindow : Window
         System.Diagnostics.Debug.WriteLine(
             $"[Cachd Settings] Parallel preloads: {_currentProfile.MaxConcurrentPreloads}"
         );
+    }
+
+    private void ApplyWindowControls(string windowControls)
+    {
+        var useWindowsStyle = windowControls == "windows";
+        TrafficWindowControls.Visibility = useWindowsStyle
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        WindowsWindowControls.Visibility = useWindowsStyle
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        UpdateWindowsMaximizeButton();
+    }
+
+    private void UpdateWindowsMaximizeButton()
+    {
+        if (WindowsMaximizeButton is not null)
+        {
+            WindowsMaximizeButton.Content = WindowState == WindowState.Maximized
+                ? "\uE923"
+                : "\uE922";
+            WindowsMaximizeButton.ToolTip = WindowState == WindowState.Maximized
+                ? "Відновити"
+                : "Розгорнути";
+        }
     }
 
     private void ApplyTheme(string theme)
@@ -1395,7 +1421,11 @@ public partial class MainWindow : Window
     {
         WindowState =
             WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        UpdateWindowsMaximizeButton();
     }
+
+    private void MainWindow_StateChanged(object? sender, EventArgs e)
+        => UpdateWindowsMaximizeButton();
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
