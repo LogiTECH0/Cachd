@@ -74,8 +74,6 @@
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
             <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
-            <Setter Property="FontSize" Value="10"/>
             <Setter Property="Focusable" Value="False"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -243,6 +241,9 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
+                    <StackPanel Orientation="Horizontal"
+                                VerticalAlignment="Center">
+
                     <StackPanel x:Name="TrafficWindowControls"
                                 Orientation="Horizontal"
                                 VerticalAlignment="Center">
@@ -278,42 +279,12 @@
 
                     </StackPanel>
 
-                    <StackPanel x:Name="WindowsWindowControls"
-                                Orientation="Horizontal"
-                                VerticalAlignment="Center"
-                                Visibility="Collapsed">
-                        <Button Style="{StaticResource WindowsCaptionButton}"
-                                Content="&#xE921;"
-                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
-                                Click="MinimizeWindow_Click"
-                                ToolTip="Згорнути"/>
-                        <Button x:Name="WindowsMaximizeButton"
-                                Style="{StaticResource WindowsCaptionButton}"
-                                Content="&#xE922;"
-                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
-                                Click="MaximizeWindow_Click"
-                                ToolTip="Розгорнути"/>
-                        <Button Style="{StaticResource WindowsCloseButton}"
-                                Content="&#xE8BB;"
-                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
-                                Click="CloseWindow_Click"
-                                ToolTip="Закрити"/>
-                    </StackPanel>
-
-                    <TextBlock Grid.Column="1"
-                               Text="cachd"
-                               FontSize="17"
-                               FontWeight="Bold"
-                               Foreground="{DynamicResource AccentBrush}"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center"/>
-
-                    <Button Grid.Column="2"
-                            x:Name="IntelligenceToggleButton"
+                    <Button x:Name="IntelligenceToggleButton"
                             Style="{StaticResource RoundedToolbarButton}"
                             Content="✦"
                             Width="34"
                             Height="30"
+                            Margin="12,0,0,0"
                             Background="{DynamicResource ControlBackgroundBrush}"
                             Foreground="{DynamicResource AccentBrush}"
                             BorderThickness="0"
@@ -322,6 +293,56 @@
                             ToolTip="Smart suggestions"
                             shell:WindowChrome.IsHitTestVisibleInChrome="True"
                             Click="IntelligenceToggle_Click"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="WindowsWindowControls"
+                                Grid.Column="2"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                        <Button Style="{StaticResource WindowsCaptionButton}"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="MinimizeWindow_Click"
+                                ToolTip="Згорнути">
+                            <Path Data="M 1,7 L 13,7"
+                                  Width="14" Height="14"
+                                  Stroke="{DynamicResource PrimaryTextBrush}"
+                                  StrokeThickness="1.2"
+                                  StrokeStartLineCap="Square"
+                                  StrokeEndLineCap="Square"/>
+                        </Button>
+                        <Button x:Name="WindowsMaximizeButton"
+                                Style="{StaticResource WindowsCaptionButton}"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="MaximizeWindow_Click"
+                                ToolTip="Розгорнути">
+                            <Path x:Name="WindowsMaximizeGlyph"
+                                  Data="M 2,2 L 12,2 L 12,12 L 2,12 Z"
+                                  Width="14" Height="14"
+                                  Stroke="{DynamicResource PrimaryTextBrush}"
+                                  StrokeThickness="1.2"
+                                  StrokeLineJoin="Miter"/>
+                        </Button>
+                        <Button Style="{StaticResource WindowsCloseButton}"
+                                shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                                Click="CloseWindow_Click"
+                                ToolTip="Закрити">
+                            <Path Data="M 3,3 L 11,11 M 11,3 L 3,11"
+                                  Width="14" Height="14"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.2"
+                                  StrokeStartLineCap="Square"
+                                  StrokeEndLineCap="Square"/>
+                        </Button>
+                    </StackPanel>
+
+                    <TextBlock Grid.ColumnSpan="3"
+                               Text="cachd"
+                               FontSize="17"
+                               FontWeight="Bold"
+                               Foreground="{DynamicResource AccentBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"/>
 
                 </Grid>
             </Border>

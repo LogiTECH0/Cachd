@@ -1,13 +1,14 @@
 
 #define MyAppName "Cachd"
-#define MyAppVersion "0.2.0-beta"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Cachd"
+#define MyAppDisplayVersion "MVP Release"
 #define MyAppExeName "Cachd.Browser.exe"
 
 [Setup]
 AppId={{A71C7D31-9E2B-4D7F-8C32-1B6A0E5F9A41}
 AppName={#MyAppName}
-AppVersion={#MyAppVersion}
+AppVersion={#MyAppDisplayVersion}
 AppPublisher={#MyAppPublisher}
 
 DefaultDirName={autopf}\Cachd

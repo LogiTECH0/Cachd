@@ -561,9 +561,10 @@ public partial class MainWindow : Window
     {
         if (WindowsMaximizeButton is not null)
         {
-            WindowsMaximizeButton.Content = WindowState == WindowState.Maximized
-                ? "\uE923"
-                : "\uE922";
+            WindowsMaximizeGlyph.Data = Geometry.Parse(
+                WindowState == WindowState.Maximized
+                    ? "M 4,2 L 12,2 L 12,10 M 10,4 L 2,4 L 2,12 L 10,12 Z"
+                    : "M 2,2 L 12,2 L 12,12 L 2,12 Z");
             WindowsMaximizeButton.ToolTip = WindowState == WindowState.Maximized
                 ? "Відновити"
                 : "Розгорнути";
