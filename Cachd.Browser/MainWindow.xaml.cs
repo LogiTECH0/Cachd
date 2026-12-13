@@ -31,6 +31,12 @@ public partial class MainWindow : Window
     private readonly List<NavigationEvent> _navigationHistory = [];
     private readonly HashSet<BrowserTab> _pendingOnlineReturns = [];
     private bool _isOfflineModeEnabled;
+    private bool _isAutomaticallyOfflineModeEnabled;
+    private bool _connectivityCheckInProgress;
+    private readonly DispatcherTimer _connectivityTimer = new()
+    {
+        Interval = TimeSpan.FromSeconds(2)
+    };
     private readonly SemaphoreSlim _offlineModeTransition = new(1, 1);
     private readonly INextPagePredictor _transitionPredictor = new TransitionPredictor();
 
@@ -55,6 +61,8 @@ public partial class MainWindow : Window
         _offlineCacheBridge = new OfflineCacheBridge(_cacheManager);
         _offlineSnapshotService = new OfflineSnapshotService();
 
+        LoadVisitHistory();
+        LoadNavigationHistory();
         ApplyRuntimeSettings(App.CurrentSettings);
         try
         {
@@ -74,12 +82,12 @@ public partial class MainWindow : Window
 
         App.SettingsChanged += OnSettingsChanged;
 
-        LoadVisitHistory();
-        LoadNavigationHistory();
         Strings.Language = App.CurrentSettings.Language;
         ApplyIntelligenceText();
 
         AddTab();
+        _connectivityTimer.Tick += async (_, _) => await CheckInternetConnectionAsync();
+        _connectivityTimer.Start();
     }
 
     private void AttachMaximizeWorkAreaHook()
@@ -194,7 +202,11 @@ public partial class MainWindow : Window
 
     private async void OfflineModeToggle_Click(object sender, RoutedEventArgs e)
     {
-        await SetOfflineModeAsync(!_isOfflineModeEnabled);
+        _isAutomaticallyOfflineModeEnabled = false;
+        if (_isOfflineModeEnabled)
+            await SetOfflineModeAsync(false);
+        else
+            await SwitchTabsToOfflineAsync();
     }
 
     private async Task SetOfflineModeAsync(bool offline)
@@ -233,6 +245,16 @@ public partial class MainWindow : Window
                         continue;
 
                     var sourceUrl = _offlineCacheBridge.GetOriginalUrlForSnapshot(tab.CurrentUrl ?? string.Empty);
+                    if (sourceUrl is null)
+                    {
+                        var offlinePageSource = GetOriginalUrlFromOfflinePage(tab.CurrentUrl);
+                        if (offlinePageSource is not null)
+                        {
+                            tab.Browser.Address = offlinePageSource;
+                            continue;
+                        }
+                    }
+
                     if (sourceUrl is not null)
                     {
                         if (tab.Browser.IsLoading)
@@ -251,15 +273,110 @@ public partial class MainWindow : Window
 
     private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
-        if (!e.IsAvailable || !_isOfflineModeEnabled)
+        if (!e.IsAvailable)
+        {
+            Dispatcher.BeginInvoke(new Action(async () =>
+            {
+                if (_isOfflineModeEnabled)
+                    return;
+
+                _isAutomaticallyOfflineModeEnabled = true;
+                await SwitchTabsToOfflineAsync();
+            }));
+            return;
+        }
+
+        if (_isAutomaticallyOfflineModeEnabled)
+            Dispatcher.BeginInvoke(new Action(async () => await CheckInternetConnectionAsync()));
+    }
+
+    private async Task CheckInternetConnectionAsync()
+    {
+        if (_connectivityCheckInProgress)
             return;
 
-        Dispatcher.BeginInvoke(new Action(async () => await SetOfflineModeAsync(false)));
+        _connectivityCheckInProgress = true;
+        try
+        {
+            var isAvailable = await InternetConnectivityChecker.IsInternetAvailableAsync();
+            if (!isAvailable)
+            {
+                if (!_isOfflineModeEnabled)
+                {
+                    _isAutomaticallyOfflineModeEnabled = true;
+                    await SwitchTabsToOfflineAsync();
+                }
+
+                return;
+            }
+
+            if (_isAutomaticallyOfflineModeEnabled)
+            {
+                _isAutomaticallyOfflineModeEnabled = false;
+                await SetOfflineModeAsync(false);
+            }
+        }
+        finally
+        {
+            _connectivityCheckInProgress = false;
+        }
+    }
+
+    private void OnBrowserNetworkLost(string url)
+    {
+        Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                && uri.Scheme is "http" or "https")
+            {
+                if (!_isOfflineModeEnabled)
+                    _isAutomaticallyOfflineModeEnabled = true;
+                await SwitchTabsToOfflineAsync();
+            }
+        }));
+    }
+
+    private async Task SwitchTabsToOfflineAsync()
+    {
+        if (_isOfflineModeEnabled)
+            return;
+
+        // Read page URLs before emulating offline mode: Chromium may replace the
+        // active document with an error page as soon as the network is cut off.
+        var targets = new List<(BrowserTab Tab, string Url, string? SnapshotUrl)>();
+        foreach (var tab in _tabs.ToArray())
+        {
+            if (!_tabs.Contains(tab))
+                continue;
+
+            var currentUrl = tab.Browser.GetBrowser()?.MainFrame?.Url;
+            if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("http" or "https"))
+            {
+                currentUrl = tab.CurrentUrl;
+                if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out uri)
+                    || uri.Scheme is not ("http" or "https"))
+                    continue;
+            }
+
+            targets.Add((tab, uri.AbsoluteUri, _offlineCacheBridge.GetSnapshotFileUrl(uri.AbsoluteUri)));
+        }
+
+        await SetOfflineModeAsync(true);
+
+        foreach (var target in targets)
+        {
+            if (!_tabs.Contains(target.Tab))
+                continue;
+
+            target.Tab.Browser.Address = target.SnapshotUrl
+                ?? $"cachd://offline?url={Uri.EscapeDataString(target.Url)}";
+        }
     }
 
     private void OnLoadFailed(CefBrowser failedBrowser, string failedUrl)
     {
-        Dispatcher.BeginInvoke(() =>
+        Dispatcher.BeginInvoke(new Action(async () =>
         {
             var tab = _tabs.FirstOrDefault(t => ReferenceEquals(t.Browser, failedBrowser));
 
@@ -270,6 +387,10 @@ public partial class MainWindow : Window
                 return;
 
             if (uri.Scheme is not ("http" or "https"))
+                return;
+
+            if (!_isOfflineModeEnabled
+                && await InternetConnectivityChecker.IsInternetAvailableAsync())
                 return;
 
             var snapshotUrl = _offlineCacheBridge.GetSnapshotFileUrl(uri.AbsoluteUri);
@@ -288,7 +409,7 @@ public partial class MainWindow : Window
             );
 
             tab.Browser.Address = $"cachd://offline?url={Uri.EscapeDataString(failedUrl)}";
-        });
+        }));
     }
 
     private string GetHomePageUrl()
@@ -543,6 +664,8 @@ public partial class MainWindow : Window
         System.Diagnostics.Debug.WriteLine(
             $"[Cachd Settings] Parallel preloads: {_currentProfile.MaxConcurrentPreloads}"
         );
+
+        _offlineSnapshotService.RemoveExpired(settings.SnapshotRetentionDays, _navigationHistory);
     }
 
     private void ApplyWindowControls(string windowControls)
@@ -637,52 +760,46 @@ public partial class MainWindow : Window
             || uri.Scheme is not ("http" or "https"))
             return;
 
-        const string styleId = "cachd-unstyled-dark-theme";
-        var lightThemeScript = $"document.getElementById('{styleId}')?.remove();";
-        var darkThemeScript = $$"""
+        const string styleId = "cachd-page-theme";
+        var themeScript = $$"""
             (() => {
               const styleId = '{{styleId}}';
               const existing = document.getElementById(styleId);
+              const isLight = {{(isLight ? "true" : "false")}};
               const hasAuthorStyles = [...document.styleSheets].some((sheet) => {
+                if (sheet.ownerNode?.id === styleId) return false;
                 try { return sheet.cssRules.length > 0; }
                 catch { return true; }
-              }) || document.querySelector('[style]') !== null;
+              }) || [...document.querySelectorAll('[style], [bgcolor], [color], [background]')]
+                .some(el => !!el.getAttribute('style')?.trim() || el.hasAttribute('bgcolor')
+                  || el.hasAttribute('color') || el.hasAttribute('background'));
 
-              const colors = getComputedStyle(document.body || document.documentElement);
-              const background = colors.backgroundColor.match(/[\d.]+/g)?.map(Number) || [];
-              const foreground = colors.color.match(/[\d.]+/g)?.map(Number) || [];
-              const luminance = ([r, g, b]) => {
-                const channel = (value) => {
-                  const normalized = value / 255;
-                  return normalized <= .04045 ? normalized / 12.92 : ((normalized + .055) / 1.055) ** 2.4;
-                };
-                return .2126 * channel(r) + .7152 * channel(g) + .0722 * channel(b);
-              };
-              const hasDarkBackgroundWithDarkText = background.length >= 3
-                && foreground.length >= 3
-                && luminance(background) < .25
-                && luminance(foreground) < .4;
-
-              if (hasAuthorStyles && !hasDarkBackgroundWithDarkText) {
+              if (hasAuthorStyles) {
                 existing?.remove();
                 return;
               }
-              if (existing || !document.body) return;
+              if (!document.body) return;
 
-              const style = document.createElement('style');
+              const style = existing || document.createElement('style');
               style.id = styleId;
-              style.textContent = `
+              style.textContent = isLight ? `
+                :root { color-scheme: light !important; }
+                html, body { background: #fff !important; color: #172126 !important; }
+                body * { color: #172126 !important; }
+                a, a * { color: #0658a6 !important; }
+                input, button, select, textarea { background: #fff !important; color: #172126 !important; }
+              ` : `
                 :root { color-scheme: dark !important; }
                 html, body { background: #051014 !important; color: #f1f1f1 !important; }
                 body * { color: #f1f1f1 !important; }
                 a, a * { color: #8ab4ff !important; }
-                input, button, select, textarea { background: #101a20 !important; }
+                input, button, select, textarea { background: #101a20 !important; color: #f1f1f1 !important; }
               `;
-              (document.head || document.documentElement).appendChild(style);
+              if (!existing) (document.head || document.documentElement).appendChild(style);
             })();
             """;
 
-        tab.Browser.ExecuteScriptAsync(isLight ? lightThemeScript : darkThemeScript);
+        tab.Browser.ExecuteScriptAsync(themeScript);
     }
 
     private void OnSettingsChanged(CachdSettings settings)
@@ -782,6 +899,29 @@ public partial class MainWindow : Window
             && uri.Scheme.Equals("cachd", StringComparison.OrdinalIgnoreCase)
             && uri.Host.Equals("offline", StringComparison.OrdinalIgnoreCase);
 
+    private static string? GetOriginalUrlFromOfflinePage(string? url)
+    {
+        if (!IsOfflinePage(url)
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return null;
+
+        foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = part.IndexOf('=');
+            if (separator < 0
+                || !Uri.UnescapeDataString(part[..separator]).Equals("url", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var value = Uri.UnescapeDataString(part[(separator + 1)..]);
+            return Uri.TryCreate(value, UriKind.Absolute, out var originalUri)
+                && (originalUri.Scheme is "http" or "https")
+                    ? originalUri.AbsoluteUri
+                    : null;
+        }
+
+        return null;
+    }
+
     private void OpenLinkInNewTab(string url)
     {
         Dispatcher.BeginInvoke(new Action(() => AddTab(url)));
@@ -813,7 +953,10 @@ public partial class MainWindow : Window
                     if (Uri.TryCreate(onlineUrl, UriKind.Absolute, out var uri)
                         && uri.Scheme is "http" or "https")
                         browser.Address = uri.AbsoluteUri;
-                }))));
+                })),
+                OnBrowserNetworkLost,
+                _offlineSnapshotService.ClearAll,
+                OpenLinkInNewTab));
         browser.JavascriptObjectRepository.Register("cachdOffline", _offlineCacheBridge);
         browser.Address = url;
         browser.IsBrowserInitializedChanged += (_, _) =>
@@ -902,6 +1045,22 @@ public partial class MainWindow : Window
                     && httpStatusCode <= 0)
                     return;
 
+                if (loadedUri is not null && loadedUri.Scheme is "http" or "https")
+                {
+                    tab.Browser.ExecuteScriptAsync("""
+                        (() => {
+                          if (window.__cachdOfflineListener) return;
+                          window.__cachdOfflineListener = true;
+                          window.addEventListener('offline', () => {
+                            if (!window.CefSharp?.BindObjectAsync) return;
+                            CefSharp.BindObjectAsync('cachdSystem')
+                              .then(() => cachdSystem.networkLost(location.href))
+                              .catch(error => console.warn('[Cachd Offline] Network change handling failed', error));
+                          });
+                        })();
+                        """);
+                }
+
                 RecordNavigation(tab, loadedUrl);
 
                 if (IsHomePage(loadedUrl))
@@ -975,6 +1134,9 @@ public partial class MainWindow : Window
                     System.Diagnostics.Debug.WriteLine(savedPath is null
                         ? $"[Cachd Offline] Snapshot unavailable for {completedUri}"
                         : $"[Cachd Offline] Snapshot saved: {savedPath}");
+                    _offlineSnapshotService.RemoveExpired(
+                        App.CurrentSettings.SnapshotRetentionDays,
+                        _navigationHistory);
                 }
                 finally
                 {
@@ -1111,15 +1273,23 @@ public partial class MainWindow : Window
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
             return;
 
+        bool isWebPage = uri.Scheme is "http" or "https";
+        if (isWebPage)
+            _offlineSnapshotService.MarkVisited(url, DateTimeOffset.UtcNow);
+        else if (IsOfflineSnapshot(url))
+        {
+            var sourceUrl = _offlineCacheBridge.GetOriginalUrlForSnapshot(url);
+            if (sourceUrl is not null)
+                _offlineSnapshotService.MarkVisited(sourceUrl, DateTimeOffset.UtcNow);
+        }
+
         if (url == tab.CurrentUrl)
             return;
-
-        bool isWebPage = uri.Scheme is "http" or "https";
 
         if (isWebPage)
         {
             _cacheManager.MarkVisited(url);
-            var navigationEvent = new NavigationEvent(url, DateTimeOffset.Now, tab.CurrentUrl);
+            var navigationEvent = new NavigationEvent(url, DateTimeOffset.UtcNow, tab.CurrentUrl);
 
             tab.History.Add(navigationEvent);
             _navigationHistory.Add(navigationEvent);
@@ -1270,16 +1440,24 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(input))
             return;
 
-        if (
-            Uri.TryCreate(input, UriKind.Absolute, out var uri)
-            && (uri.Scheme == "http" || uri.Scheme == "https" || uri.Scheme == "cachd")
-        )
+        if (Uri.TryCreate(input, UriKind.Absolute, out var uri)
+            && (uri.Scheme is "http" or "https" or "cachd"))
         {
-            tab.Browser.Address = input;
+            tab.Browser.Address = uri.AbsoluteUri;
             return;
         }
 
-        tab.Browser.Address = input;
+        if (!input.Any(char.IsWhiteSpace)
+            && Uri.TryCreate($"https://{input}", UriKind.Absolute, out var webUri)
+            && (webUri.Host.Contains('.')
+                || webUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                || System.Net.IPAddress.TryParse(webUri.Host, out _)))
+        {
+            tab.Browser.Address = webUri.AbsoluteUri;
+            return;
+        }
+
+        tab.Browser.Address = $"https://www.google.com/search?q={Uri.EscapeDataString(input)}";
     }
 
     private void GoButton_Click(object sender, RoutedEventArgs e)
@@ -1532,6 +1710,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _connectivityTimer.Stop();
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         BrowserHost.Content = null;
 

@@ -7,6 +7,7 @@ const parallelPreloads = document.getElementById("parallelPreloads");
 const startupPage = document.getElementById("startupPage");
 const theme = document.getElementById("theme");
 const windowControls = document.getElementById("windowControls");
+const snapshotRetentionDays = document.getElementById("snapshotRetentionDays");
 const customNote = document.getElementById("customNote");
 
 const presets = {
@@ -39,6 +40,7 @@ const defaultSettings = {
   startupPage: "home",
   theme: "dark",
   windowControls: "traffic",
+  snapshotRetentionDays: 90,
 };
 
 let settings = { ...defaultSettings };
@@ -55,6 +57,7 @@ function fromBridgeSettings(data) {
     startupPage: data.startupPage ?? "home",
     theme: data.theme ?? "dark",
     windowControls: data.windowControls ?? "traffic",
+    snapshotRetentionDays: data.snapshotRetentionDays ?? 90,
   };
 }
 
@@ -69,6 +72,7 @@ function toBridgeSettings() {
     startupPage: settings.startupPage,
     theme: settings.theme,
     windowControls: settings.windowControls,
+    snapshotRetentionDays: settings.snapshotRetentionDays,
   };
 }
 
@@ -98,6 +102,7 @@ function renderSettings() {
   startupPage.value = settings.startupPage;
   theme.value = settings.theme;
   windowControls.value = settings.windowControls;
+  snapshotRetentionDays.value = String(settings.snapshotRetentionDays);
   document.documentElement.dataset.theme = settings.theme;
 
   modeCards.forEach((card) => {
@@ -120,6 +125,7 @@ function showToast(text, isError = false) {
 
 const clearHistoryButton = document.getElementById("clearHistoryButton");
 const clearCacheButton = document.getElementById("clearCacheButton");
+const clearSnapshotsButton = document.getElementById("clearSnapshotsButton");
 
 clearHistoryButton.addEventListener("click", async () => {
   if (!window.confirm("Clear saved browsing history and reset suggestions? Offline snapshots will stay available."))
@@ -152,6 +158,23 @@ clearCacheButton.addEventListener("click", async () => {
     showToast("Could not clear cache", true);
   } finally {
     clearCacheButton.disabled = false;
+  }
+});
+
+clearSnapshotsButton.addEventListener("click", async () => {
+  if (!window.confirm("Delete all offline snapshots and their saved form values?"))
+    return;
+
+  clearSnapshotsButton.disabled = true;
+  try {
+    await CefSharp.BindObjectAsync("cachdSystem");
+    const count = await cachdSystem.clearOfflineSnapshots();
+    showToast(`Offline snapshots cleared (${count})`);
+  } catch (error) {
+    console.error("[Cachd Settings] Could not clear offline snapshots:", error);
+    showToast("Could not clear snapshots", true);
+  } finally {
+    clearSnapshotsButton.disabled = false;
   }
 });
 
@@ -230,6 +253,10 @@ startupPage.addEventListener("change", updateStartupPage);
 theme.addEventListener("change", updateTheme);
 windowControls.addEventListener("change", async () => {
   settings.windowControls = windowControls.value;
+  await saveSettings();
+});
+snapshotRetentionDays.addEventListener("change", async () => {
+  settings.snapshotRetentionDays = Number(snapshotRetentionDays.value);
   await saveSettings();
 });
 

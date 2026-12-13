@@ -120,6 +120,12 @@ public sealed class SettingsStore
         settings.CacheBudgetMb = Math.Clamp(
             settings.CacheBudgetMb, 100, 1000);
 
+        settings.SnapshotRetentionDays = settings.SnapshotRetentionDays switch
+        {
+            0 or 7 or 30 or 90 or 180 or 365 => settings.SnapshotRetentionDays,
+            _ => 90
+        };
+
         settings.MaxConcurrentPreloads = Math.Clamp(
             settings.MaxConcurrentPreloads, 1, 4);
 

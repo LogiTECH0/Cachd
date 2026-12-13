@@ -77,6 +77,24 @@ internal sealed class OfflineFormStateStore
             File.Delete(path);
     }
 
+    public void ClearAll()
+    {
+        if (!Directory.Exists(_directory))
+            return;
+
+        foreach (var path in Directory.EnumerateFiles(_directory, "*.json"))
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Could not clear saved form state: {ex.Message}");
+            }
+        }
+    }
+
     private static bool TryGetKey(string url, out string key)
     {
         key = string.Empty;

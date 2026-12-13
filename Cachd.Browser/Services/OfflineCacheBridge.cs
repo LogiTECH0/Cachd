@@ -45,12 +45,15 @@ public sealed class OfflineCacheBridge
                     continue;
 
                 var openPath = interactiveHtml ?? mhtmlPath;
-                pages.Add((page?.LastVisitedAt ?? metadata.SavedAt, new
+                var lastVisitedAt = metadata.LastVisitedAt ?? metadata.SavedAt;
+                if (page?.LastVisitedAt is { } cacheVisit && cacheVisit > lastVisitedAt)
+                    lastVisitedAt = cacheVisit;
+                pages.Add((lastVisitedAt, new
                     {
                         url = metadata.Url,
                         mhtmlUrl = CreateOfflineUrl(openPath),
                         title = GetTitleFromUrl(metadata.Url),
-                        lastVisited = (page?.LastVisitedAt ?? metadata.SavedAt).ToUnixTimeSeconds(),
+                        lastVisited = lastVisitedAt.ToUnixTimeSeconds(),
                         visitCount = page is { VisitCount: > 0 }
                             ? page.VisitCount
                             : savedVisitCounts.GetValueOrDefault(metadata.Url)

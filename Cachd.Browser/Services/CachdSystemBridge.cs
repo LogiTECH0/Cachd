@@ -12,6 +12,9 @@ public sealed class CachdSystemBridge
     private readonly Func<string, string> _getOfflineFormState;
     private readonly Action<string> _clearOfflineFormState;
     private readonly Action<string> _returnToOnline;
+    private readonly Action<string> _networkLost;
+    private readonly Func<int> _clearOfflineSnapshots;
+    private readonly Action<string> _openInNewTab;
 
     private static readonly JsonSerializerOptions JsonOptions =
         new(JsonSerializerDefaults.Web);
@@ -23,7 +26,10 @@ public sealed class CachdSystemBridge
         Func<string, string, bool> saveOfflineFormState,
         Func<string, string> getOfflineFormState,
         Action<string> clearOfflineFormState,
-        Action<string> returnToOnline)
+        Action<string> returnToOnline,
+        Action<string> networkLost,
+        Func<int> clearOfflineSnapshots,
+        Action<string> openInNewTab)
     {
         _clearHistory = clearHistory;
         _clearCache = clearCache;
@@ -32,6 +38,9 @@ public sealed class CachdSystemBridge
         _getOfflineFormState = getOfflineFormState;
         _clearOfflineFormState = clearOfflineFormState;
         _returnToOnline = returnToOnline;
+        _networkLost = networkLost;
+        _clearOfflineSnapshots = clearOfflineSnapshots;
+        _openInNewTab = openInNewTab;
     }
 
     public string GetRecommendedMode()
@@ -86,4 +95,13 @@ public sealed class CachdSystemBridge
 
     public void ReturnToOnline(string url)
         => _returnToOnline(url);
+
+    public void NetworkLost(string url)
+        => _networkLost(url);
+
+    public int ClearOfflineSnapshots()
+        => _clearOfflineSnapshots();
+
+    public void OpenInNewTab(string url)
+        => _openInNewTab(url);
 }

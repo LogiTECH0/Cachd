@@ -32,15 +32,21 @@ function updateClock() {
 updateClock();
 setInterval(updateClock, 1000);
 
-document.getElementById("searchForm").addEventListener("submit", (event) => {
+document.getElementById("searchForm").addEventListener("submit", async (event) => {
   event.preventDefault();
 
   const query = document.getElementById("searchInput").value.trim();
 
   if (!query) return;
 
-  window.location.href =
-    "https://www.google.com/search?q=" + encodeURIComponent(query);
+  const searchUrl = "https://www.google.com/search?q=" + encodeURIComponent(query);
+  try {
+    await CefSharp.BindObjectAsync("cachdSystem");
+    cachdSystem.openInNewTab(searchUrl);
+  } catch (error) {
+    console.warn("[Cachd Home] Could not open search in a new tab.", error);
+    window.location.href = searchUrl;
+  }
 });
 
 function renderMostVisited(sites) {

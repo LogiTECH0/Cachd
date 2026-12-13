@@ -140,4 +140,7 @@ internal static class OfflineSnapshotResolver
     }
 }
 
-internal sealed record OfflineSnapshotMetadata(string Url, DateTimeOffset SavedAt);
+internal sealed record OfflineSnapshotMetadata(
+    string Url,
+    DateTimeOffset SavedAt,
+    DateTimeOffset? LastVisitedAt = null);

@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Cachd.Core;
 using CefSharp;
 using CefSharp.Wpf;
 
@@ -13,6 +14,7 @@ namespace Cachd.Browser.Services;
 public sealed class OfflineSnapshotService
 {
     private readonly string _storageDirectory;
+    private readonly OfflineFormStateStore _formStateStore;
     private const string FormStateMarker = "data-cachd-local-form-state=\"v7\"";
     private const string SourceHashMarker = "data-cachd-source-hash=\"";
 
@@ -26,6 +28,102 @@ public sealed class OfflineSnapshotService
         );
 
         Directory.CreateDirectory(_storageDirectory);
+        _formStateStore = new OfflineFormStateStore(Path.Combine(_storageDirectory, "FormState"));
+    }
+
+    public void MarkVisited(string url, DateTimeOffset visitedAt)
+    {
+        var path = OfflineSnapshotResolver.FindSnapshotPath(_storageDirectory, url);
+        if (path is null)
+            return;
+
+        var metadata = OfflineSnapshotResolver.ReadMetadata(path);
+        if (metadata is null
+            || metadata.LastVisitedAt is { } lastVisited && lastVisited >= visitedAt)
+            return;
+
+        try
+        {
+            var metadataPath = path + ".json";
+            var temporaryPath = metadataPath + ".tmp";
+            File.WriteAllText(temporaryPath,
+                JsonSerializer.Serialize(metadata with { LastVisitedAt = visitedAt }), Encoding.UTF8);
+            File.Move(temporaryPath, metadataPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Could not update snapshot visit time: {ex.Message}");
+        }
+    }
+
+    public int RemoveExpired(int retentionDays, IReadOnlyCollection<NavigationEvent> history)
+    {
+        if (retentionDays <= 0 || !Directory.Exists(_storageDirectory))
+            return 0;
+
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays);
+        var removed = 0;
+        foreach (var path in Directory.EnumerateFiles(_storageDirectory, "*.mhtml", SearchOption.TopDirectoryOnly))
+        {
+            var metadata = OfflineSnapshotResolver.ReadMetadata(path);
+            if (metadata is null)
+                continue;
+
+            var lastVisited = history
+                .Where(item => SamePage(item.Url, metadata.Url))
+                .Select(item => (DateTimeOffset?)item.VisitedAt)
+                .Max() ?? metadata.LastVisitedAt ?? metadata.SavedAt;
+            if (metadata.LastVisitedAt is { } savedVisit && savedVisit > lastVisited)
+                lastVisited = savedVisit;
+
+            if (lastVisited >= cutoff)
+                continue;
+
+            DeleteSnapshotFiles(path);
+            _formStateStore.Clear(metadata.Url);
+            removed++;
+        }
+
+        return removed;
+    }
+
+    public int ClearAll()
+    {
+        if (!Directory.Exists(_storageDirectory))
+            return 0;
+
+        var paths = Directory.EnumerateFiles(_storageDirectory, "*.mhtml", SearchOption.TopDirectoryOnly).ToArray();
+        var removed = 0;
+        foreach (var path in paths)
+        {
+            DeleteSnapshotFiles(path);
+            removed++;
+        }
+
+        _formStateStore.ClearAll();
+        return removed;
+    }
+
+    private static bool SamePage(string first, string second)
+        => Uri.TryCreate(first, UriKind.Absolute, out var firstUri)
+            && Uri.TryCreate(second, UriKind.Absolute, out var secondUri)
+            && Uri.Compare(firstUri, secondUri, UriComponents.HttpRequestUrl,
+                UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0;
+
+    private static void DeleteSnapshotFiles(string path)
+    {
+        foreach (var file in new[] { path, path + ".json", Path.ChangeExtension(path, ".html") })
+        {
+            try
+            {
+                if (File.Exists(file))
+                    File.Delete(file);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Could not remove snapshot file: {ex.Message}");
+            }
+        }
     }
 
     public async Task<string?> SaveAsync(
@@ -141,7 +239,8 @@ public sealed class OfflineSnapshotService
                 }
 
                 var stagedMetadataPath = Path.Combine(stagingDirectory, Path.GetFileName(filePath) + ".json");
-                var metadata = new OfflineSnapshotMetadata(normalizedUrl, DateTimeOffset.UtcNow);
+                var now = DateTimeOffset.UtcNow;
+                var metadata = new OfflineSnapshotMetadata(normalizedUrl, now, now);
                 await File.WriteAllTextAsync(
                     stagedMetadataPath,
                     JsonSerializer.Serialize(metadata),
