@@ -40,7 +40,6 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _offlineModeTransition = new(1, 1);
     private readonly INextPagePredictor _transitionPredictor = new TransitionPredictor();
 
-    private readonly INextPagePredictor _baselinePredictor = new MostFrequentPredictor();
     private ResourceProfile _currentProfile = ResourceProfile.Balanced;
 
     private readonly PreloadingManager _preloadingManager = new(ResourceProfile.Balanced);
@@ -341,8 +340,6 @@ public partial class MainWindow : Window
         if (_isOfflineModeEnabled)
             return;
 
-        // Read page URLs before emulating offline mode: Chromium may replace the
-        // active document with an error page as soon as the network is cut off.
         var targets = new List<(BrowserTab Tab, string Url, string? SnapshotUrl)>();
         foreach (var tab in _tabs.ToArray())
         {
@@ -768,11 +765,16 @@ public partial class MainWindow : Window
               const isLight = {{(isLight ? "true" : "false")}};
               const hasAuthorStyles = [...document.styleSheets].some((sheet) => {
                 if (sheet.ownerNode?.id === styleId) return false;
+                // A declared external stylesheet is intentional styling even when
+                // its CSSOM is temporarily empty or protected by cross-origin rules.
+                if (sheet.href) return true;
                 try { return sheet.cssRules.length > 0; }
                 catch { return true; }
-              }) || [...document.querySelectorAll('[style], [bgcolor], [color], [background]')]
+              }) || document.querySelector('link[rel~="stylesheet"]:not([disabled])') !== null
+                || [...document.querySelectorAll('style:not(#' + styleId + '), [style], [bgcolor], [color], [background]')]
                 .some(el => !!el.getAttribute('style')?.trim() || el.hasAttribute('bgcolor')
-                  || el.hasAttribute('color') || el.hasAttribute('background'));
+                  || el.hasAttribute('color') || el.hasAttribute('background')
+                  || (el.tagName === 'STYLE' && !!el.textContent?.trim()));
 
               if (hasAuthorStyles) {
                 existing?.remove();
@@ -935,7 +937,7 @@ public partial class MainWindow : Window
             KeyboardHandler = new BrowserKeyboardHandler()
         };
 
-        var requestHandler = new CachdRequestHandler(OnLoadFailed, OpenLinkInNewTab);
+        var requestHandler = new CachdRequestHandler(OnLoadFailed);
         requestHandler.Attach(browser);
         browser.LifeSpanHandler = new CachdLifeSpanHandler(OpenLinkInNewTab);
 
@@ -1201,6 +1203,24 @@ public partial class MainWindow : Window
             return;
 
         UpdateActiveTab();
+
+        if (BrowserTabs.SelectedItem is FrameworkElement selectedTab)
+        {
+            Dispatcher.BeginInvoke(
+                new Action(selectedTab.BringIntoView),
+                DispatcherPriority.Loaded);
+        }
+    }
+
+    private void TabStrip_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        var scrollViewer = BrowserTabs.Template.FindName(
+            "TabStripScrollViewer", BrowserTabs) as ScrollViewer;
+        if (scrollViewer is null || e.Delta == 0)
+            return;
+
+        scrollViewer.ScrollToHorizontalOffset(scrollViewer.HorizontalOffset - e.Delta);
+        e.Handled = true;
     }
 
     private void UpdateActiveTab()
@@ -1283,8 +1303,25 @@ public partial class MainWindow : Window
                 _offlineSnapshotService.MarkVisited(sourceUrl, DateTimeOffset.UtcNow);
         }
 
-        if (url == tab.CurrentUrl)
+        var isSameUrl = string.Equals(
+            NormalizePredictionUrl(url),
+            NormalizePredictionUrl(tab.CurrentUrl),
+            StringComparison.Ordinal);
+        if (isSameUrl)
+        {
+            if (isWebPage)
+            {
+                var revisit = new NavigationEvent(url, DateTimeOffset.UtcNow, tab.CurrentUrl);
+                tab.History.Add(revisit);
+                _navigationHistory.Add(revisit);
+                _visitHistory.Add(url);
+                SaveNavigationHistory();
+                SaveVisitHistory();
+                if (GetActiveTab() == tab)
+                    UpdatePredictions(tab);
+            }
             return;
+        }
 
         if (isWebPage)
         {
@@ -1334,16 +1371,17 @@ public partial class MainWindow : Window
                 $"[Cachd Debug] History item: {item.PreviousUrl} -> {item.Url}"
             );
         }
+        const int maxResults = 10;
         IReadOnlyList<PagePrediction> predictions;
         if (isWebPage)
         {
-            predictions = _transitionPredictor.Predict(tab.History, tab.CurrentUrl!, 5);
+            predictions = _transitionPredictor.Predict(_navigationHistory, tab.CurrentUrl!, maxResults);
             if (predictions.Count == 0)
-                predictions = _baselinePredictor.Predict(tab.History, tab.CurrentUrl!, 5);
+                predictions = GetContextualPredictions(tab.CurrentUrl!, maxResults);
         }
         else
         {
-            predictions = GetMostVisitedHostPredictions(tab.History);
+            predictions = GetMostVisitedHostPredictions(_navigationHistory, maxResults);
         }
 
         if (predictions.Count == 0)
@@ -1375,15 +1413,29 @@ public partial class MainWindow : Window
 
             if (candidate is not null)
             {
-                var prediction = predictions.First(p => p.Url == candidate);
+                var normalizedCandidate = NormalizePredictionUrl(candidate);
+                var prediction = predictions.FirstOrDefault(p =>
+                    string.Equals(
+                        NormalizePredictionUrl(p.Url),
+                        normalizedCandidate,
+                        StringComparison.Ordinal));
 
-                _cacheManager.AddCandidate(candidate, prediction.Score);
+                if (prediction is null)
+                {
+                    _preloadingManager.CompletePreload(candidate);
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[Cachd Cache] Ignored candidate with no matching prediction: {candidate}");
+                }
+                else
+                {
+                    _cacheManager.AddCandidate(candidate, prediction.Score);
 
-                System.Diagnostics.Debug.WriteLine(
-                    $"[Cachd Cache] Candidate registered: {candidate} | Score: {prediction.Score}"
-                );
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[Cachd Cache] Candidate registered: {candidate} | Score: {prediction.Score}"
+                    );
 
-                _preloadExecutor.Preload(candidate);
+                    _preloadExecutor.Preload(candidate);
+                }
             }
         }
         /////// ТЕСТИ //////
@@ -1395,8 +1447,98 @@ public partial class MainWindow : Window
         }
     }
 
+    private IReadOnlyList<PagePrediction> GetContextualPredictions(
+        string currentUrl,
+        int maxResults)
+    {
+        if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out var currentUri))
+            return Array.Empty<PagePrediction>();
+
+        var normalizedCurrentUrl = NormalizePredictionUrl(currentUrl);
+        var currentHost = NormalizePredictionHost(currentUri.Host);
+        var exactTransitionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var sameSiteTransitionCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var item in _navigationHistory)
+        {
+            var destination = NormalizePredictionUrl(item.Url);
+            if (destination.Length == 0)
+                continue;
+
+            if (NormalizePredictionUrl(item.PreviousUrl).Equals(
+                    normalizedCurrentUrl, StringComparison.Ordinal))
+                exactTransitionCounts[destination] = exactTransitionCounts.GetValueOrDefault(destination) + 1;
+
+            if (Uri.TryCreate(item.PreviousUrl, UriKind.Absolute, out var previousUri)
+                && NormalizePredictionHost(previousUri.Host).Equals(
+                    currentHost, StringComparison.OrdinalIgnoreCase))
+                sameSiteTransitionCounts[destination] = sameSiteTransitionCounts.GetValueOrDefault(destination) + 1;
+        }
+
+        var visits = _navigationHistory
+            .Select(item => new
+            {
+                Item = item,
+                Url = NormalizePredictionUrl(item.Url),
+                Uri = Uri.TryCreate(item.Url, UriKind.Absolute, out var pageUri)
+                    && pageUri.Scheme is "http" or "https"
+                    ? pageUri
+                    : null
+            })
+            .Where(item => item.Uri is not null
+                && item.Url.Length > 0
+                && !item.Url.Equals(normalizedCurrentUrl, StringComparison.Ordinal))
+            .GroupBy(item => item.Url, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                var candidate = group.First();
+                var visitCount = group.Count();
+                var exactTransitions = exactTransitionCounts.GetValueOrDefault(candidate.Url);
+                var sameSiteTransitions = sameSiteTransitionCounts.GetValueOrDefault(candidate.Url);
+                var isSameSite = NormalizePredictionHost(candidate.Uri!.Host)
+                    .Equals(currentHost, StringComparison.OrdinalIgnoreCase);
+                var sharedPathSegments = currentUri.AbsolutePath
+                    .Split('/', StringSplitOptions.RemoveEmptyEntries)
+                    .Zip(candidate.Uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                    .TakeWhile(segments => segments.First.Equals(
+                        segments.Second, StringComparison.OrdinalIgnoreCase))
+                    .Count();
+                var daysSinceVisit = Math.Max(0, (DateTimeOffset.UtcNow - group.Max(x => x.Item.VisitedAt)).TotalDays);
+                var recencyScore = Math.Max(0, 4 - daysSinceVisit);
+                var score = visitCount
+                    + Math.Min(exactTransitions, 10) * 20
+                    + Math.Min(sameSiteTransitions, 10) * 5
+                    + (isSameSite ? 12 : 0)
+                    + Math.Min(sharedPathSegments, 2) * 4
+                    + recencyScore;
+
+                return new PagePrediction(candidate.Url, score);
+            })
+            .OrderByDescending(prediction => prediction.Score)
+            .ThenBy(prediction => prediction.Url, StringComparer.OrdinalIgnoreCase)
+            .Take(maxResults)
+            .ToArray();
+
+        return visits;
+    }
+
+    private static string NormalizePredictionUrl(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || uri.Scheme is not ("http" or "https"))
+            return string.Empty;
+
+        var normalized = new UriBuilder(uri) { Fragment = string.Empty }.Uri.AbsoluteUri;
+        return normalized.TrimEnd('/');
+    }
+
+    private static string NormalizePredictionHost(string host)
+        => host.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+            ? host[4..]
+            : host;
+
     private static IReadOnlyList<PagePrediction> GetMostVisitedHostPredictions(
-        IReadOnlyList<NavigationEvent> history)
+        IReadOnlyList<NavigationEvent> history,
+        int maxResults)
     {
         return history
             .Where(item => Uri.TryCreate(item.Url, UriKind.Absolute, out var pageUri)
@@ -1413,7 +1555,7 @@ public partial class MainWindow : Window
                 group.Count()))
             .OrderByDescending(prediction => prediction.Score)
             .ThenBy(prediction => prediction.Url, StringComparer.OrdinalIgnoreCase)
-            .Take(5)
+            .Take(maxResults)
             .ToArray();
     }
 

@@ -309,9 +309,6 @@ public sealed class OfflineSnapshotService
                     if (image.loading === 'lazy') image.loading = 'eager';
                   }
 
-                  // Chromium's MHTML capture can omit web fonts even when their CSS
-                  // stylesheets are present. Download @font-face sources while online
-                  // and add data-URI copies to the document before taking the snapshot.
                   const fontStylesheets = await Promise.all(Array.from(document.styleSheets, async sheet => {
                     try {
                       return {
@@ -358,7 +355,7 @@ public sealed class OfflineSnapshotService
                         const dataUrl = `data:${mime};base64,${btoa(binary)}`;
                         result = result.replace(match[0], `url("${dataUrl}")`);
                         embedded = true;
-                      } catch { /* Keep the original URL if this font cannot be fetched. */ }
+                      } catch { }
                     }
                     return embedded ? result : '';
                   }));

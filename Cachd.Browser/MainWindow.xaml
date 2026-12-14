@@ -367,14 +367,20 @@
                 <TabControl x:Name="BrowserTabs"
                             Background="Transparent"
                             BorderThickness="0"
+                            PreviewMouseWheel="TabStrip_PreviewMouseWheel"
                             SelectionChanged="BrowserTabs_SelectionChanged">
 
                     <TabControl.Template>
                         <ControlTemplate TargetType="{x:Type TabControl}">
                             <Grid KeyboardNavigation.TabNavigation="Local">
-                                <TabPanel IsItemsHost="True"
-                                          Background="Transparent"
-                                          VerticalAlignment="Bottom"/>
+                                <ScrollViewer x:Name="TabStripScrollViewer"
+                                              HorizontalScrollBarVisibility="Hidden"
+                                              VerticalScrollBarVisibility="Disabled"
+                                              CanContentScroll="False">
+                                    <TabPanel IsItemsHost="True"
+                                              Background="Transparent"
+                                              VerticalAlignment="Bottom"/>
+                                </ScrollViewer>
                             </Grid>
                         </ControlTemplate>
                     </TabControl.Template>
