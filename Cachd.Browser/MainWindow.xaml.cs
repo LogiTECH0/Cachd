@@ -568,7 +568,11 @@ public partial class MainWindow : Window
 
     private object GetMostVisitedSites()
     {
-        return _visitHistory
+        var visits = _visitHistory.Count > 0
+            ? _visitHistory
+            : _navigationHistory.Select(item => item.Url);
+
+        return visits
             .Where(url =>
                 Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
             )
@@ -765,8 +769,6 @@ public partial class MainWindow : Window
               const isLight = {{(isLight ? "true" : "false")}};
               const hasAuthorStyles = [...document.styleSheets].some((sheet) => {
                 if (sheet.ownerNode?.id === styleId) return false;
-                // A declared external stylesheet is intentional styling even when
-                // its CSSOM is temporarily empty or protected by cross-origin rules.
                 if (sheet.href) return true;
                 try { return sheet.cssRules.length > 0; }
                 catch { return true; }
@@ -827,9 +829,21 @@ public partial class MainWindow : Window
         if (!IsHomePage(tab.CurrentUrl))
             return;
 
-        var json = JsonSerializer.Serialize(GetMostVisitedSites());
-
-        tab.Browser.ExecuteScriptAsync($"window.renderMostVisited({json});");
+        var script = $$"""
+            (() => {
+              let attempts = 0;
+              const render = () => {
+                if (location.protocol !== 'cachd:' || location.hostname !== 'home') return;
+                if (typeof window.refreshMostVisited === 'function') {
+                  window.refreshMostVisited();
+                  return;
+                }
+                if (++attempts < 50) setTimeout(render, 100);
+              };
+              render();
+            })();
+            """;
+        tab.Browser.ExecuteScriptAsync(script);
     }
 
     private bool IsHomePage(string? url)
@@ -947,6 +961,7 @@ public partial class MainWindow : Window
                 ClearBrowsingHistoryAsync,
                 ClearBrowserCacheAsync,
                 _offlineCacheBridge.GetCachedPagesJson,
+                () => JsonSerializer.Serialize(GetMostVisitedSites()),
                 _offlineCacheBridge.SaveOfflineFormState,
                 _offlineCacheBridge.GetOfflineFormStateJson,
                 _offlineCacheBridge.ClearOfflineFormState,
@@ -1242,6 +1257,9 @@ public partial class MainWindow : Window
         UpdateSecurityIcon(tab.CurrentUrl);
 
         UpdatePredictions(tab);
+
+        if (IsHomePage(tab.CurrentUrl))
+            UpdateHomePage(tab);
     }
 
     private void UpdateTabTitle(BrowserTab tab)
@@ -1438,7 +1456,6 @@ public partial class MainWindow : Window
                 }
             }
         }
-        /////// ТЕСТИ //////
         foreach (var prediction in predictions)
         {
             System.Diagnostics.Debug.WriteLine(

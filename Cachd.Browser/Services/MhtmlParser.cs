@@ -79,6 +79,7 @@ public static class MhtmlParser
             var selectedMainDocument = false;
             var resources = new Dictionary<string, string>();
             var stylesheets = new List<CssArchiveResource>();
+            var htmlResources = new List<(string ContentLocation, string ContentId, string Content)>();
 
             foreach (var part in parts)
             {
@@ -141,9 +142,13 @@ public static class MhtmlParser
                         htmlContent = body;
                         selectedMainDocument = true;
                     }
-                    else if (!selectedMainDocument && htmlContent is null)
+                    else
                     {
-                        htmlContent = body;
+                        if (!selectedMainDocument && htmlContent is null)
+                            htmlContent = body;
+
+                        if (!string.IsNullOrEmpty(contentLocation) || !string.IsNullOrEmpty(contentId))
+                            htmlResources.Add((contentLocation, contentId, body));
                     }
 
                     System.Diagnostics.Debug.WriteLine(
@@ -200,6 +205,17 @@ public static class MhtmlParser
 
                 foreach (var resourceKey in GetResourceKeys(stylesheet.ContentLocation, stylesheet.ContentId))
                     resources[resourceKey] = cssDataUri;
+            }
+
+            foreach (var htmlResource in htmlResources)
+            {
+                var childHtml = InlineHtmlResources(
+                    htmlResource.Content,
+                    htmlResource.ContentLocation ?? snapshotUrl,
+                    resources);
+                var dataUri = $"data:text/html;charset=utf-8;base64,{Convert.ToBase64String(Encoding.UTF8.GetBytes(childHtml))}";
+                foreach (var key in GetResourceKeys(htmlResource.ContentLocation ?? string.Empty, htmlResource.ContentId))
+                    resources[key] = dataUri;
             }
 
             System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] HTML content length: {htmlContent.Length}");
@@ -281,7 +297,7 @@ public static class MhtmlParser
 
         return Regex.Replace(
             html,
-            @"(?is)<(?<tag>img|source|video|audio|track|script|link|image|use|input)\b[^>]*>",
+            @"(?is)<(?<tag>img|source|video|audio|track|script|link|image|use|input|iframe)\b[^>]*>",
             match => InlineHtmlTagResources(match.Value, match.Groups["tag"].Value, documentLocation, resources),
             RegexOptions.IgnoreCase);
     }
@@ -315,6 +331,12 @@ public static class MhtmlParser
                     WebUtility.HtmlDecode(match.Groups["url"].Value.Trim()),
                     documentLocation ?? string.Empty,
                     resources);
+                if (replacement is null
+                    && tag == "script"
+                    && Uri.TryCreate(match.Groups["url"].Value.Trim(), UriKind.Absolute, out var scriptUri)
+                    && scriptUri.Scheme is "http" or "https")
+                    System.Diagnostics.Debug.WriteLine($"[Cachd MHTML] Script was not present in the snapshot: {scriptUri}");
+
                 return replacement is null
                     ? match.Value
                     : match.Groups["prefix"].Value + match.Groups["quote"].Value
@@ -382,6 +404,19 @@ public static class MhtmlParser
                         StringComparison.OrdinalIgnoreCase) == 0)
                     return resource.Value;
             }
+
+            var pathMatches = resources
+                .Where(resource => Uri.TryCreate(resource.Key, UriKind.Absolute, out var resourceUri)
+                    && Uri.Compare(absoluteReference, resourceUri,
+                        UriComponents.SchemeAndServer | UriComponents.Path,
+                        UriFormat.SafeUnescaped,
+                        StringComparison.OrdinalIgnoreCase) == 0)
+                .Select(resource => resource.Value)
+                .Distinct(StringComparer.Ordinal)
+                .Take(2)
+                .ToArray();
+            if (pathMatches.Length == 1)
+                return pathMatches[0];
 
             return null;
         }

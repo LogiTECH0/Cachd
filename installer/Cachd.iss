@@ -1,6 +1,6 @@
 
 #define MyAppName "Cachd"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Cachd"
 #define MyAppExeName "Cachd.Browser.exe"
 

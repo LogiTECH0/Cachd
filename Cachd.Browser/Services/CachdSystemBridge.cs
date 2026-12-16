@@ -8,6 +8,7 @@ public sealed class CachdSystemBridge
     private readonly Func<Task<string>> _clearHistory;
     private readonly Func<Task<string>> _clearCache;
     private readonly Func<string> _getCachedPages;
+    private readonly Func<string> _getMostVisitedSites;
     private readonly Func<string, string, bool> _saveOfflineFormState;
     private readonly Func<string, string> _getOfflineFormState;
     private readonly Action<string> _clearOfflineFormState;
@@ -23,6 +24,7 @@ public sealed class CachdSystemBridge
         Func<Task<string>> clearHistory,
         Func<Task<string>> clearCache,
         Func<string> getCachedPages,
+        Func<string> getMostVisitedSites,
         Func<string, string, bool> saveOfflineFormState,
         Func<string, string> getOfflineFormState,
         Action<string> clearOfflineFormState,
@@ -34,6 +36,7 @@ public sealed class CachdSystemBridge
         _clearHistory = clearHistory;
         _clearCache = clearCache;
         _getCachedPages = getCachedPages;
+        _getMostVisitedSites = getMostVisitedSites;
         _saveOfflineFormState = saveOfflineFormState;
         _getOfflineFormState = getOfflineFormState;
         _clearOfflineFormState = clearOfflineFormState;
@@ -83,6 +86,9 @@ public sealed class CachdSystemBridge
 
     public string GetCachedPagesJson()
         => _getCachedPages();
+
+    public string GetMostVisitedSitesJson()
+        => _getMostVisitedSites();
 
     public bool SaveOfflineFormState(string url, string json)
         => _saveOfflineFormState(url, json);

@@ -40,18 +40,20 @@ public sealed class OfflineCacheBridge
                     continue;
 
                 var page = _cacheManager.GetPage(metadata.Url);
-                var interactiveHtml = OfflineSnapshotService.EnsureInteractiveHtml(mhtmlPath);
+                var interactiveHtml = OfflineSnapshotService.EnsureInteractiveHtml(
+                    mhtmlPath,
+                    _formStateStore.Get(metadata.Url));
                 if (interactiveHtml is null && MhtmlParser.IsChromiumErrorArchive(mhtmlPath))
                     continue;
 
-                var openPath = interactiveHtml ?? mhtmlPath;
+                var openUrl = CreateOfflineUrl(interactiveHtml ?? mhtmlPath);
                 var lastVisitedAt = metadata.LastVisitedAt ?? metadata.SavedAt;
                 if (page?.LastVisitedAt is { } cacheVisit && cacheVisit > lastVisitedAt)
                     lastVisitedAt = cacheVisit;
                 pages.Add((lastVisitedAt, new
                     {
                         url = metadata.Url,
-                        mhtmlUrl = CreateOfflineUrl(openPath),
+                        mhtmlUrl = openUrl,
                         title = GetTitleFromUrl(metadata.Url),
                         lastVisited = lastVisitedAt.ToUnixTimeSeconds(),
                         visitCount = page is { VisitCount: > 0 }
@@ -94,7 +96,10 @@ public sealed class OfflineCacheBridge
         if (snapshotPath is null)
             return null;
 
-        var htmlPath = OfflineSnapshotService.EnsureInteractiveHtml(snapshotPath);
+        var metadata = OfflineSnapshotResolver.ReadMetadata(snapshotPath);
+        var htmlPath = OfflineSnapshotService.EnsureInteractiveHtml(
+            snapshotPath,
+            metadata is null ? "[]" : _formStateStore.Get(metadata.Url));
         if (htmlPath is null && MhtmlParser.IsChromiumErrorArchive(snapshotPath))
             return null;
 

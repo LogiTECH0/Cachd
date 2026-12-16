@@ -99,3 +99,15 @@ function renderMostVisited(sites) {
     container.appendChild(link);
   });
 }
+
+window.refreshMostVisited = async function () {
+  try {
+    await CefSharp.BindObjectAsync("cachdSystem");
+    const sites = JSON.parse(await cachdSystem.getMostVisitedSitesJson());
+    renderMostVisited(sites);
+  } catch (error) {
+    console.warn("[Cachd Home] Could not load browsing history.", error);
+  }
+};
+
+window.refreshMostVisited();

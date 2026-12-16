@@ -15,9 +15,6 @@ public sealed class OfflineSnapshotService
 {
     private readonly string _storageDirectory;
     private readonly OfflineFormStateStore _formStateStore;
-    private const string FormStateMarker = "data-cachd-local-form-state=\"v7\"";
-    private const string SourceHashMarker = "data-cachd-source-hash=\"";
-
     public OfflineSnapshotService()
     {
         _storageDirectory = Path.Combine(
@@ -228,15 +225,14 @@ public sealed class OfflineSnapshotService
                 var stagedHtmlPath = Path.ChangeExtension(stagedArchivePath, ".html");
                 await File.WriteAllTextAsync(stagedArchivePath, response.Data, Encoding.UTF8);
 
-                var stagedInteractiveHtml = await Task.Run(() =>
-                    EnsureInteractiveHtml(stagedArchivePath, stagedHtmlPath, hash));
-                if (stagedInteractiveHtml is null
-                    && MhtmlParser.IsChromiumErrorArchive(stagedArchivePath))
+                if (MhtmlParser.IsChromiumErrorArchive(stagedArchivePath))
                 {
                     System.Diagnostics.Debug.WriteLine(
                         $"[Cachd Offline] Chromium error page was not saved as {normalizedUrl}.");
                     return null;
                 }
+
+                var stagedInteractiveHtml = EnsureInteractiveHtml(stagedArchivePath, "[]");
 
                 var stagedMetadataPath = Path.Combine(stagingDirectory, Path.GetFileName(filePath) + ".json");
                 var now = DateTimeOffset.UtcNow;
@@ -248,13 +244,7 @@ public sealed class OfflineSnapshotService
 
                 File.Move(stagedArchivePath, filePath, overwrite: true);
                 if (stagedInteractiveHtml is not null)
-                {
-                    File.Move(
-                        stagedInteractiveHtml,
-                        Path.ChangeExtension(filePath, ".html"),
-                        overwrite: true);
-                }
-
+                    File.Move(stagedInteractiveHtml, Path.ChangeExtension(filePath, ".html"), overwrite: true);
                 File.Move(stagedMetadataPath, filePath + ".json", overwrite: true);
             }
             finally
@@ -263,19 +253,8 @@ public sealed class OfflineSnapshotService
                     Directory.Delete(stagingDirectory, recursive: true);
             }
 
-            var htmlPath = File.Exists(Path.ChangeExtension(filePath, ".html"))
-                ? Path.ChangeExtension(filePath, ".html")
-                : null;
-            if (htmlPath is not null)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[Cachd Offline] Interactive HTML copy saved: {htmlPath}");
-            }
-            else
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[Cachd Offline] Could not extract HTML document from archive: {filePath}");
-            }
+            if (!File.Exists(Path.ChangeExtension(filePath, ".html")))
+                System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Interactive HTML copy unavailable for {filePath}");
 
             System.Diagnostics.Debug.WriteLine(
                 $"[Cachd Offline] Snapshot saved: {url}"
@@ -451,19 +430,7 @@ public sealed class OfflineSnapshotService
         }
     }
 
-    private static bool LooksLikeHtmlDocument(string content)
-        => MhtmlParser.IsHtmlDocument(content);
-
-    public static string? EnsureInteractiveHtml(string mhtmlPath)
-        => EnsureInteractiveHtml(
-            mhtmlPath,
-            Path.ChangeExtension(mhtmlPath, ".html"),
-            Path.GetFileNameWithoutExtension(mhtmlPath));
-
-    private static string? EnsureInteractiveHtml(
-        string mhtmlPath,
-        string htmlPath,
-        string snapshotId)
+    public static string? CreateFormStateScript(string mhtmlPath, string savedStateJson)
     {
         try
         {
@@ -471,29 +438,54 @@ public sealed class OfflineSnapshotService
                 return null;
 
             var sourceHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(mhtmlPath)));
+            var sourceUrl = OfflineSnapshotResolver.ReadSnapshotContentLocation(mhtmlPath) ?? string.Empty;
+            var wrappedScript = FormStateScript
+                .Replace("__SNAPSHOT_ID__", Path.GetFileNameWithoutExtension(mhtmlPath), StringComparison.Ordinal)
+                .Replace("__SOURCE_HASH__", sourceHash, StringComparison.Ordinal)
+                .Replace("__SOURCE_URL_JSON__", JsonSerializer.Serialize(sourceUrl), StringComparison.Ordinal)
+                .Replace("__INITIAL_STATE_JSON__", JsonSerializer.Serialize(savedStateJson), StringComparison.Ordinal);
+            var match = Regex.Match(wrappedScript, @"<script\b[^>]*>(?<code>[\s\S]*?)</script\s*>", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups["code"].Value : null;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[Cachd Offline] Could not create form state script for {mhtmlPath}: {ex.Message}");
+            return null;
+        }
+    }
+
+    public static string? EnsureInteractiveHtml(string mhtmlPath, string? savedStateJson = null)
+    {
+        try
+        {
+            if (!File.Exists(mhtmlPath))
+                return null;
+
+            savedStateJson ??= "[]";
+            var htmlPath = Path.ChangeExtension(mhtmlPath, ".html");
+            var sourceHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(mhtmlPath)));
+            var stateHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(savedStateJson)));
+            var marker = $"data-cachd-form-state-hash=\"{stateHash}\"";
             if (File.Exists(htmlPath))
             {
-                var existingHtml = File.ReadAllText(htmlPath);
-                if (existingHtml.Contains(FormStateMarker, StringComparison.Ordinal)
-                    && existingHtml.Contains(SourceHashMarker, StringComparison.Ordinal))
-                {
-                    var hashMatch = Regex.Match(
-                        existingHtml,
-                        @"data-cachd-source-hash=""([0-9A-F]+)""",
-                        RegexOptions.IgnoreCase);
-                    if (hashMatch.Success
-                        && hashMatch.Groups[1].Value.Equals(sourceHash, StringComparison.OrdinalIgnoreCase))
-                        return htmlPath;
-                }
+                var currentHtml = File.ReadAllText(htmlPath);
+                if (currentHtml.Contains("data-cachd-local-form-state=\"v12\"", StringComparison.Ordinal)
+                    && currentHtml.Contains($"data-cachd-source-hash=\"{sourceHash}\"", StringComparison.OrdinalIgnoreCase)
+                    && currentHtml.Contains(marker, StringComparison.Ordinal))
+                    return htmlPath;
             }
 
             var extractedHtml = MhtmlParser.ExtractHtmlWithResources(mhtmlPath);
-            if (!LooksLikeHtmlDocument(extractedHtml)
+            if (!MhtmlParser.IsHtmlDocument(extractedHtml)
                 || MhtmlParser.IsChromiumErrorDocument(extractedHtml))
                 return null;
 
-            var sourceUrl = OfflineSnapshotResolver.ReadSnapshotContentLocation(mhtmlPath) ?? string.Empty;
-            var preparedHtml = PrepareInteractiveHtml(extractedHtml, snapshotId, sourceHash, sourceUrl);
+            var script = CreateFormStateScript(mhtmlPath, savedStateJson);
+            if (script is null)
+                return null;
+
+            var preparedHtml = PrepareInteractiveHtml(extractedHtml, script, sourceHash, stateHash);
             var temporaryPath = htmlPath + ".tmp";
             File.WriteAllText(temporaryPath, preparedHtml, Encoding.UTF8);
             File.Move(temporaryPath, htmlPath, overwrite: true);
@@ -501,49 +493,30 @@ public sealed class OfflineSnapshotService
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(
-                $"[Cachd Offline] Could not prepare interactive HTML for {mhtmlPath}: {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"[Cachd Offline] Could not prepare interactive HTML for {mhtmlPath}: {ex.Message}");
             return null;
         }
     }
 
-    private static string PrepareInteractiveHtml(string html, string snapshotId, string sourceHash, string sourceUrl)
+    private static string PrepareInteractiveHtml(string html, string script, string sourceHash, string stateHash)
     {
-        html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*>[\s\S]*?</\1\s*>", "", RegexOptions.IgnoreCase);
-        html = Regex.Replace(html, @"<(iframe|object|embed|applet|frame)\b[^>]*/?>", "", RegexOptions.IgnoreCase);
+        html = Regex.Replace(html, @"<(object|embed|applet|frame)\b[^>]*>[\s\S]*?</\1\s*>", "", RegexOptions.IgnoreCase);
+        html = Regex.Replace(html, @"<(object|embed|applet|frame)\b[^>]*/?>", "", RegexOptions.IgnoreCase);
         html = Regex.Replace(html,
-            @"\s+on[a-z][\w:-]*\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)",
-            "", RegexOptions.IgnoreCase);
-        html = Regex.Replace(html,
-            @"(?<name>\b(?:href|src|action|formaction)\s*=\s*)(?<q>[""'])(?<value>.*?)\k<q>",
-            match => WebUtility.HtmlDecode(match.Groups["value"].Value)
-                    .TrimStart()
-                    .StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
-                ? match.Groups["name"].Value + match.Groups["q"].Value + "#" + match.Groups["q"].Value
-                : match.Value,
-            RegexOptions.IgnoreCase | RegexOptions.Singleline);
-
-        var script = FormStateScript
-            .Replace("__SNAPSHOT_ID__", snapshotId, StringComparison.Ordinal)
-            .Replace("__SOURCE_HASH__", sourceHash, StringComparison.Ordinal)
-            .Replace("__SOURCE_URL_JSON__", JsonSerializer.Serialize(sourceUrl), StringComparison.Ordinal);
-        const string offlinePolicy = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; worker-src 'none'\">";
-        var headEnd = html.LastIndexOf("</head>", StringComparison.OrdinalIgnoreCase);
-        if (headEnd >= 0)
-            html = html.Insert(headEnd, offlinePolicy);
-        else
-            html = html.Replace("<html", "<html" + offlinePolicy, StringComparison.OrdinalIgnoreCase);
+            @"<meta\b(?=[^>]*\bhttp-equiv\s*=\s*(?:['""]\s*)?content-security-policy(?:\s*['""])?)[^>]*>",
+            "",
+            RegexOptions.IgnoreCase);
+        var scriptTag = $"<script data-cachd-local-form-state=\"v12\" data-cachd-source-hash=\"{sourceHash}\" data-cachd-form-state-hash=\"{stateHash}\">{script}</script>";
         var bodyEnd = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
-        return bodyEnd >= 0
-            ? html.Insert(bodyEnd, script)
-            : html + script;
+        return bodyEnd >= 0 ? html.Insert(bodyEnd, scriptTag) : html + scriptTag;
     }
 
     private const string FormStateScript = """
-        <script data-cachd-local-form-state="v7" data-cachd-source-hash="__SOURCE_HASH__">
+        <script data-cachd-local-form-state="v12" data-cachd-source-hash="__SOURCE_HASH__">
         (() => {
-          const storageKey = 'cachd-form-state-v1:__SNAPSHOT_ID__';
+          const storageKey = 'cachd-form-state-v2:__SNAPSHOT_ID__';
           const sourceUrl = __SOURCE_URL_JSON__;
+          const initialStateJson = __INITIAL_STATE_JSON__;
           const excluded = /password|passwd|passcode|secret|token|auth|csrf|cookie|credit|card|cvv|cvc|ssn|social.?security|one.?time.?code|(^|[^a-z])otp([^a-z]|$)|(^|[^a-z])pin([^a-z]|$)/i;
           const controls = () => Array.from(document.querySelectorAll('input, textarea, select'));
           let bridgeSave = Promise.resolve();
@@ -563,21 +536,32 @@ public sealed class OfflineSnapshotService
               && !['password', 'hidden', 'file', 'submit', 'button', 'reset', 'image'].includes(type)
               && !el.disabled;
           };
+          const controlKey = (el) => {
+            const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+              .map(id => document.getElementById(id)?.textContent || '').join(' ');
+            const question = el.closest('[role="listitem"]')?.querySelector('[role="heading"]')?.textContent || '';
+            const label = el.labels?.[0]?.textContent || el.getAttribute('aria-label') || labelledBy || question;
+            const normalizedLabel = label.trim().replace(/\s+/g, ' ').slice(0, 240);
+            if (!el.id && !el.name && !el.autocomplete && !normalizedLabel) return null;
+            const optionValue = ['checkbox', 'radio'].includes(el.type) ? el.value : '';
+            return JSON.stringify([el.type || el.tagName.toLowerCase(), el.id || '', el.name || '', el.autocomplete || '', normalizedLabel, optionValue]);
+          };
           const save = (flushNative = false) => {
             try {
               const state = controls().map((el, index) => {
                 if (!eligible(el)) return null;
+                const key = controlKey(el);
                 if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type))
-                  return { index, id: el.id, type: el.type, name: el.name, value: el.value, checked: el.checked };
+                  return { index, key, id: el.id, type: el.type, name: el.name, value: el.value, checked: el.checked };
                 if (el instanceof HTMLSelectElement && el.multiple)
-                  return { index, id: el.id, type: 'select-multiple', name: el.name,
+                  return { index, key, id: el.id, type: 'select-multiple', name: el.name,
                     values: Array.from(el.selectedOptions, option => option.value) };
-                return { index, id: el.id, type: el.type || el.tagName.toLowerCase(), name: el.name,
+                return { index, key, id: el.id, type: el.type || el.tagName.toLowerCase(), name: el.name,
                   value: String(el.value || '').slice(0, 50000) };
               });
               const json = JSON.stringify(state);
               if (json.length > 900000) throw new Error('Form data is too large');
-              localStorage.setItem(storageKey, json);
+              try { localStorage.setItem(storageKey, json); } catch { }
               clearTimeout(saveTimer);
               if (flushNative) return persistNative(json);
               saveTimer = setTimeout(() => persistNative(json).catch(error =>
@@ -606,7 +590,7 @@ public sealed class OfflineSnapshotService
           const clear = shadow.querySelector('button');
           clear.addEventListener('click', () => {
             try {
-              localStorage.removeItem(storageKey);
+              try { localStorage.removeItem(storageKey); } catch { }
               if (sourceUrl && window.CefSharp?.BindObjectAsync)
                 CefSharp.BindObjectAsync('cachdSystem')
                   .then(() => cachdSystem.clearOfflineFormState(sourceUrl));
@@ -624,11 +608,20 @@ public sealed class OfflineSnapshotService
           });
 
           try {
-            const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+            let localState = '';
+            try { localState = localStorage.getItem(storageKey) || ''; } catch { }
+            const saved = JSON.parse(localState || initialStateJson || '[]');
             if (saved.length) message.textContent = 'Restored saved values from this device';
             for (const item of saved) {
-              const el = controls()[item.index];
-              if (!el || !eligible(el) || el.type !== item.type || (el.name || '') !== item.name) continue;
+              const candidates = controls().filter(eligible);
+              const el = item.key
+                ? candidates.find(candidate => controlKey(candidate) === item.key)
+                : (item.id || item.name)
+                  ? candidates.find(candidate => candidate.type === item.type
+                    && (!item.id || candidate.id === item.id)
+                    && (!item.name || candidate.name === item.name))
+                  : null;
+              if (!el || el.type !== item.type || (el.name || '') !== item.name) continue;
               if (item.type === 'checkbox' || item.type === 'radio') el.checked = !!item.checked;
               else if (item.type === 'select-multiple') {
                 const values = new Set(item.values || []);
